@@ -1,0 +1,10 @@
+#pragma once
+#include <string_view>
+namespace her_memeries::database {
+inline constexpr std::string_view migration_2 = R"HERMIG(@HER_MEMERIES_MIGRATION_2@)HERMIG";
+inline constexpr std::string_view migration_3 = R"HERMIG(@HER_MEMERIES_MIGRATION_3@)HERMIG";
+inline constexpr std::string_view migration_4 = R"HERMIG(@HER_MEMERIES_MIGRATION_4@)HERMIG";
+inline constexpr std::string_view migration_5 = R"HERMIG(@HER_MEMERIES_MIGRATION_5@)HERMIG";
+inline constexpr std::string_view migration_6 = R"HERMIG(@HER_MEMERIES_MIGRATION_6@)HERMIG";
+inline constexpr std::string_view migration_7 = R"HERMIG(@HER_MEMERIES_MIGRATION_7@)HERMIG";
+}

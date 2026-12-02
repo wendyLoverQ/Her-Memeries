@@ -1,0 +1,19 @@
+:root {
+  font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color: #29352d; background: #f4f3ed; font-synthesis: none;
+  --color-bg: #f4f3ed; --color-surface: #fffefb; --color-subtle: #efeee7; --color-ink: #29352d;
+  --color-muted: #7b857b; --color-border: #e2e4db; --color-accent: #536d58; --color-accent-soft: #e7eee3;
+  --color-amber: #a47d42; --color-amber-soft: #f3ecd9; --color-red: #a55245; --color-red-soft: #f7e7e1;
+  --color-graph-line: #bac7b5; --color-graph-dot: #dce2d6; --color-shadow: #29352d12;
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 20px; --space-6: 24px; --space-8: 32px; --space-10: 40px;
+  --radius-sm: 8px; --radius-md: 12px; --radius-lg: 20px; --radius-pill: 999px;
+  --font-xs: 11px; --font-sm: 12px; --font-md: 14px; --font-lg: 17px; --font-xl: 24px; --font-title: 30px;
+  --control-height: 38px; --sidebar-width: 260px; --inspector-width: 300px;
+  --shadow-panel: 0 12px 40px var(--color-shadow);
+}
+* {box-sizing: border-box}
+body {margin: 0}
+button,input,textarea,select {font: inherit}
+button {cursor: pointer}
+button:disabled {cursor: not-allowed; opacity: .5}
+:focus-visible {outline: 2px solid var(--color-accent); outline-offset: 3px}

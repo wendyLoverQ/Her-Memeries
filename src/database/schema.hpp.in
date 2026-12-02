@@ -1,0 +1,8 @@
+#pragma once
+#include <array>
+#include <string_view>
+namespace her_memeries::database {
+inline constexpr std::array<std::string_view, @HER_MEMERIES_SCHEMA_PART_COUNT@> initial_schema_parts{
+@HER_MEMERIES_SCHEMA_PARTS@
+};
+}
