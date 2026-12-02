@@ -1,0 +1,9 @@
+{
+  "runtime_path": "/absolute/path/to/llama-server",
+  "model_path": "/absolute/path/to/embedding-model.gguf",
+  "model_id": "google/embeddinggemma-300m-q8_0-0f741b5",
+  "profile_id": "8ca1925469a73af58083449a36194701",
+  "dimensions": 768,
+  "context_size": 512,
+  "threads": 2
+}

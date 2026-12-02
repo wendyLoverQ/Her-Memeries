@@ -139,7 +139,7 @@ try:
     rejected('embedding NaN refused',lambda:execute("INSERT INTO component_embedding(owner_id,component_id,component_revision,embedding_id,profile_id,source_snapshot_seq,input_material_id,dependency_digest,vector_bytes,created_seq) VALUES('o','like',1,'e','profile',2,'raw','digest',?,4)",(struct.pack('<ff',float('nan'),1),)))
     for migration in sorted((Path(__file__).resolve().parents[2]/'src/database/migrations').glob('*.sql')):
         c.executescript(migration.read_text())
-    if execute('PRAGMA user_version').fetchone() != (7,):
+    if execute('PRAGMA user_version').fetchone() != (8,):
         raise RuntimeError('current schema version mismatch')
     if execute("SELECT count(*) FROM pragma_table_list WHERE schema='main' AND name NOT LIKE 'sqlite_%' AND type='table' AND strict=1").fetchone() != (42,):
         raise RuntimeError('current STRICT table count mismatch')

@@ -21,12 +21,10 @@ export const api = {
   job: (owner:string,id:string) => request<Job>(`${base(owner)}/jobs/${encodeURIComponent(id)}`),
   biography: (owner:string) => request<Biography>(`${base(owner)}/biography`),
   ageClaim: (owner:string, age:number, asOf:string) => post<Biography>(`${base(owner)}/age-claims`,{operation_key:crypto.randomUUID(),age_years:age,as_of:asOf,age_basis:'completed_years'}),
-  models: () => request<RuntimeStatus>('/v1/models'),
-  ingest: (owner: string, text: string, author: string, authoredOn: string | null) => post<Job>(`${base(owner)}/ingest`, {text, source_author: author, authored_on: authoredOn, operation_key: crypto.randomUUID()}),
+  embeddingStatus: () => request<RuntimeStatus>('/v1/embedding/status'),
   search: (owner: string, query: string) => post<{items: SearchResult[]}>(`${base(owner)}/search`, {query, limit: 12}),
   retire: (owner:string,id:string,reason:string) => post<{last_active_snapshot:number}>(`${base(owner)}/memories/${encodeURIComponent(id)}/retire`,{operation_key:crypto.randomUUID(),reason}),
   use: (owner: string, component: string, revision: number) => post<{strength_status: string}>(`${base(owner)}/uses`, {operation_key: crypto.randomUUID(), namespace: 'web', event_key: crypto.randomUUID(), components: [{component_id: component, component_revision: revision}]}),
   timeline: (owner: string, offset=0) => request<Page<TimelineEntry>>(`${base(owner)}/timeline?offset=${offset}&limit=30`),
   personality: (owner: string) => request<Personality>(`${base(owner)}/personality`),
-  reflect: (owner: string) => post<Job>(`${base(owner)}/reflect`, {operation_key: crypto.randomUUID()}),
 }

@@ -1,5 +1,5 @@
 #include "database/sqlite.hpp"
-#include "models/gateway.hpp"
+#include "embedding/encoder.hpp"
 #include "service/memory_service.hpp"
 #include "storage/repository.hpp"
 #include "support/process_lock.hpp"
@@ -45,7 +45,7 @@ Json body(const httplib::Request &request) {
 
 /**
  * 启动 C++ 数据服务；仅明确 --initialize-schema 命令创建业务结构，普通启动不升级已有库。
- * HTTP 线程处理请求，后端持久队列串行执行本地模型任务。
+ * HTTP 线程处理请求，后端持久队列执行确定性注记和本地向量索引。
  * 开发 App：Codex；模型：GPT-6；模型 ID 无法确认。
  */
 int main(int argc, char **argv) {
@@ -92,9 +92,8 @@ int main(int argc, char **argv) {
             const char *v = std::getenv(key);
             return std::filesystem::path(v ? v : "");
         };
-        her_memeries::models::Gateway models{environment_path("HER_LOCAL_AI_SETTINGS_PATH"),
-                                             environment_path("HER_LOCAL_AI_RESOURCE_ROOT"),
-                                             environment_path("HER_MEMERIES_RUNTIME_DIR")};
+        her_memeries::embedding::Encoder models{environment_path("HER_EMBEDDING_CONFIG_PATH"),
+                                                environment_path("HER_EMBEDDING_RUNTIME_DIR")};
         her_memeries::service::MemoryService memory_service{database_path, models};
         httplib::Server server;
         server.set_payload_max_length(2 * 1024 * 1024);
@@ -113,8 +112,9 @@ int main(int argc, char **argv) {
                 send_json(response, {{"code", "database_unavailable"}}, 503);
             }
         });
-        server.Get("/v1/models",
-                   [&](const auto &, auto &response) { send_json(response, models.status()); });
+        server.Get("/v1/embedding/status", [&](const auto &, auto &response) {
+            send_json(response, Json{{"embedding", models.status()}});
+        });
         server.Get("/v1/stores", [&](const auto &request, auto &response) {
             send_json(response,
                       repository.list_stores(number(request.get_param_value("offset"), 0),
@@ -139,16 +139,8 @@ int main(int argc, char **argv) {
             send_json(response, memory_service.job(request.matches[1], request.matches[2]));
         });
         server.Post(
-            R"(/v1/stores/([0-9a-f]{32})/ingest)", [&](const auto &request, auto &response) {
-                send_json(response, memory_service.ingest(request.matches[1], body(request)), 202);
-            });
-        server.Post(
             R"(/v1/stores/([0-9a-f]{32})/search)", [&](const auto &request, auto &response) {
                 send_json(response, memory_service.search(request.matches[1], body(request)));
-            });
-        server.Post(
-            R"(/v1/stores/([0-9a-f]{32})/reflect)", [&](const auto &request, auto &response) {
-                send_json(response, memory_service.reflect(request.matches[1], body(request)), 202);
             });
         server.Get(
             R"(/v1/stores/([0-9a-f]{32})/timeline)", [&](const auto &request, auto &response) {
@@ -183,7 +175,7 @@ int main(int argc, char **argv) {
         });
         server.Post(
             R"(/v1/stores/([0-9a-f]{32})/memories)", [&](const auto &request, auto &response) {
-                const Json result = repository.write_memory(request.matches[1], body(request));
+                const Json result = memory_service.write_memory(request.matches[1], body(request));
                 send_json(response, result, result.at("replayed").get<bool>() ? 200 : 201);
             });
         server.Get(
@@ -200,6 +192,13 @@ int main(int argc, char **argv) {
                       repository.get_memory(request.matches[1], request.matches[2],
                                             number(request.get_param_value("snapshot"), 0)));
         });
+        server.Post(R"(/v1/stores/([0-9a-f]{32})/memories/([0-9a-f]{32})/index)",
+                    [&](const auto &request, auto &response) {
+                        send_json(response,
+                                  memory_service.reindex(request.matches[1], request.matches[2],
+                                                         body(request)),
+                                  202);
+                    });
         server.Post(R"(/v1/stores/([0-9a-f]{32})/memories/([0-9a-f]{32})/retire)",
                     [&](const auto &request, auto &response) {
                         send_json(response,

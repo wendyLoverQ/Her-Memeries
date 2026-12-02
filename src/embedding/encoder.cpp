@@ -1,4 +1,4 @@
-#include "models/gateway.hpp"
+#include "embedding/encoder.hpp"
 #include "support/crypto.hpp"
 #include <algorithm>
 #include <atomic>
@@ -21,18 +21,10 @@
 extern char **environ;
 #endif
 
-namespace her_memeries::models {
+namespace her_memeries::embedding {
 namespace {
 using Json = nlohmann::json;
 using namespace std::chrono_literals;
-std::string replace(std::string value, const std::string &key, const std::string &replacement) {
-    std::size_t at = 0;
-    while ((at = value.find(key, at)) != std::string::npos) {
-        value.replace(at, key.size(), replacement);
-        at += replacement.size();
-    }
-    return value;
-}
 struct Process {
 #ifdef _WIN32
     HANDLE handle = nullptr;
@@ -166,8 +158,8 @@ struct Process {
 struct Runtime {
     std::string name;
     std::filesystem::path executable, model, log;
-    bool embedding = false, configured = false;
-    int context = 8192, threads = 2, dimension = 0, port = 0;
+    bool configured = false;
+    int context = 512, threads = 2, dimension = 0, port = 0;
     std::string hash;
     std::mutex gate;
     Process process;
@@ -220,13 +212,8 @@ struct Runtime {
                                           "--sleep-idle-seconds",
                                           "120",
                                           "--no-context-shift"};
-            if (embedding)
-                args.insert(args.end(),
-                            {"--threads", std::to_string(threads), "--n-gpu-layers", "0",
-                             "--embedding", "--pooling", "mean", "--embd-normalize", "2"});
-            else
-                args.insert(args.end(), {"--n-gpu-layers", "all", "--flash-attn", "auto",
-                                         "--reasoning-budget", "2048"});
+            args.insert(args.end(), {"--threads", std::to_string(threads), "--n-gpu-layers", "0",
+                                     "--embedding", "--pooling", "mean", "--embd-normalize", "2"});
             process.start(args, log);
             const auto end = std::chrono::steady_clock::now() + 180s;
             while (std::chrono::steady_clock::now() < end) {
@@ -250,111 +237,54 @@ struct Runtime {
         }
     }
 };
-std::filesystem::path resolved(const std::string &input, const std::filesystem::path &resources) {
-#ifdef _WIN32
-    const std::string target = "win32-x64", executable = "llama-server.exe";
-#elif defined(__APPLE__)
-#if defined(__aarch64__) || defined(__arm64__)
-    const std::string target = "darwin-arm64", executable = "llama-server";
-#else
-    const std::string target = "darwin-x64", executable = "llama-server";
-#endif
-#else
-    const std::string target = "linux-x64", executable = "llama-server";
-#endif
-    auto path = std::filesystem::path(
-        replace(replace(replace(input, "%ELYA_RESOURCE_ROOT%", resources.string()),
-                        "%ELYA_LOCAL_AI_RUNTIME_TARGET%", target),
-                "%ELYA_LOCAL_AI_EXECUTABLE%", executable));
-    if (!path.is_absolute() || path.string().find('%') != std::string::npos)
-        throw std::runtime_error("model_path_invalid");
-    return path;
-}
 } // namespace
-struct Gateway::Impl {
-    Runtime chat, embedding;
+struct Encoder::Impl {
+    Runtime embedding;
+    std::string profile;
 };
-Gateway::Gateway(const std::filesystem::path &settings, const std::filesystem::path &resources,
+Encoder::Encoder(const std::filesystem::path &config_path,
                  const std::filesystem::path &runtime_directory)
     : impl_(std::make_unique<Impl>()) {
-    impl_->chat.name = "Qwen 3.5 9B";
-    impl_->embedding.name = "EmbeddingGemma 300M";
-    if (settings.empty() && resources.empty())
+    if (config_path.empty())
         return;
-    if (!settings.is_absolute() || !resources.is_absolute() || !runtime_directory.is_absolute())
-        throw std::runtime_error("model_configuration_path_invalid");
-    std::ifstream file(settings);
+    if (!config_path.is_absolute() || !runtime_directory.is_absolute())
+        throw std::runtime_error("embedding_configuration_path_invalid");
+    std::ifstream file(config_path);
     if (!file)
-        throw std::runtime_error("model_settings_unreadable");
-    Json root;
-    file >> root;
-    const auto &e = root.at("Elya"), &chat = e.at("LocalLlm"), &emb = e.at("MemoryEmbedding");
-    const auto &models = chat.at("Models");
-    auto selected = std::find_if(models.begin(), models.end(),
-                                 [](const auto &m) { return m.at("ModelId") == "qwen-3.5-9b"; });
-    if (selected == models.end())
-        throw std::runtime_error("elya_chat_model_not_found");
+        throw std::runtime_error("embedding_configuration_unreadable");
+    Json config;
+    file >> config;
+    const auto required_text = [&](const char *key) {
+        if (!config.contains(key) || !config[key].is_string() ||
+            config[key].get_ref<const std::string &>().empty())
+            throw std::runtime_error("embedding_configuration_invalid");
+        return config[key].get<std::string>();
+    };
+    auto &r = impl_->embedding;
+    r.executable = required_text("runtime_path");
+    r.model = required_text("model_path");
+    r.name = required_text("model_id");
+    impl_->profile = required_text("profile_id");
+    r.context = config.at("context_size").get<int>();
+    r.dimension = config.at("dimensions").get<int>();
+    r.threads = config.at("threads").get<int>();
+    if (!r.executable.is_absolute() || !r.model.is_absolute() || r.context <= 0 ||
+        r.dimension <= 0 || r.threads <= 0)
+        throw std::runtime_error("embedding_configuration_invalid");
     std::filesystem::create_directories(runtime_directory);
-    impl_->chat.executable = resolved(chat.at("RuntimePath"), resources);
-    impl_->chat.model = resolved(selected->at("ModelPath"), resources);
-    impl_->chat.name = selected->at("ProviderModelId");
-    impl_->chat.log = runtime_directory / "chat-model.log";
-    impl_->chat.configured = true;
-    impl_->embedding.executable = resolved(emb.at("RuntimePath"), resources);
-    impl_->embedding.model = resolved(emb.at("ModelPath"), resources);
-    impl_->embedding.name = emb.at("ModelId");
-    impl_->embedding.log = runtime_directory / "embedding-model.log";
-    impl_->embedding.context = emb.at("ContextSize");
-    impl_->embedding.dimension = emb.at("Dimensions");
-    impl_->embedding.threads = emb.at("Threads");
-    impl_->embedding.embedding = true;
-    impl_->embedding.configured = true;
+    r.log = runtime_directory / "embedding-model.log";
+    r.configured = true;
 }
-Gateway::~Gateway() = default;
-Json Gateway::status() const {
+Encoder::~Encoder() = default;
+Json Encoder::status() const {
     auto status = [](const Runtime &r) {
         const char *states[] = {"not_started", "loading", "ready", "error"};
         return Json{
             {"configured", r.configured}, {"name", r.name}, {"state", states[r.state.load()]}};
     };
-    return {{"extraction", status(impl_->chat)}, {"embedding", status(impl_->embedding)}};
+    return status(impl_->embedding);
 }
-Json Gateway::chat(const std::string &system, const std::string &user, const Json &schema,
-                   int max_tokens, bool enable_thinking, int reasoning_budget) {
-    auto &r = impl_->chat;
-    std::lock_guard lock(r.gate);
-    r.start();
-    if (max_tokens <= 0 || max_tokens >= r.context || reasoning_budget < 0 ||
-        reasoning_budget >= max_tokens)
-        throw std::runtime_error("model_token_budget_invalid");
-    const Json messages = Json::array(
-        {{{"role", "system"}, {"content", system}}, {{"role", "user"}, {"content", user}}});
-    const auto formatted = r.request(
-        "/apply-template",
-        {{"messages", messages}, {"chat_template_kwargs", {{"enable_thinking", enable_thinking}}}});
-    const auto tokens = r.request("/tokenize", {{"content", formatted.at("prompt")},
-                                                {"add_special", true},
-                                                {"parse_special", true}})
-                            .at("tokens")
-                            .size();
-    if (tokens + static_cast<std::size_t>(max_tokens) + 32 > static_cast<std::size_t>(r.context))
-        throw std::runtime_error("model_context_exceeded");
-    auto output = r.request("/v1/chat/completions",
-                            {{"model", r.name},
-                             {"messages", messages},
-                             {"temperature", 0},
-                             {"max_tokens", max_tokens},
-                             {"reasoning_budget_tokens", reasoning_budget},
-                             {"stream", false},
-                             {"chat_template_kwargs", {{"enable_thinking", enable_thinking}}},
-                             {"response_format", {{"type", "json_object"}, {"schema", schema}}}},
-                            240);
-    const auto &choice = output.at("choices").at(0);
-    if (choice.at("finish_reason") != "stop")
-        throw std::runtime_error("model_generation_incomplete");
-    return Json::parse(choice.at("message").at("content").get<std::string>());
-}
-Embedding Gateway::embed(const std::string &input, const std::string &prefix) {
+Embedding Encoder::embed(const std::string &input, const std::string &prefix) {
     auto &r = impl_->embedding;
     std::lock_guard lock(r.gate);
     r.start();
@@ -381,24 +311,18 @@ Embedding Gateway::embed(const std::string &input, const std::string &prefix) {
         throw std::runtime_error("embedding_normalization_invalid");
     return {std::move(values), actual, r.name, r.hash, r.dimension};
 }
-std::string Gateway::embedding_model() const { return impl_->embedding.name; }
-std::string Gateway::chat_model() const { return impl_->chat.name; }
-std::string Gateway::embedding_hash() {
+std::string Encoder::embedding_model() const { return impl_->embedding.name; }
+std::string Encoder::embedding_hash() {
     auto &r = impl_->embedding;
     std::lock_guard lock(r.gate);
     r.start();
     return r.hash;
 }
-std::string Gateway::chat_hash() {
-    auto &r = impl_->chat;
-    std::lock_guard lock(r.gate);
-    r.start();
-    return r.hash;
-}
-int Gateway::dimensions() const { return impl_->embedding.dimension; }
-void Gateway::stop() {
-    std::scoped_lock lock(impl_->chat.gate, impl_->embedding.gate);
-    impl_->chat.process.stop();
+std::string Encoder::profile_id() const { return impl_->profile; }
+int Encoder::context_size() const { return impl_->embedding.context; }
+int Encoder::dimensions() const { return impl_->embedding.dimension; }
+void Encoder::stop() {
+    std::lock_guard lock(impl_->embedding.gate);
     impl_->embedding.process.stop();
 }
-} // namespace her_memeries::models
+} // namespace her_memeries::embedding

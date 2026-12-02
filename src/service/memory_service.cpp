@@ -1,7 +1,6 @@
 #include "service/memory_service.hpp"
 #include "database/sqlite.hpp"
 #include "domain/lifespan.hpp"
-#include "service/schema_validation.hpp"
 #include "support/crypto.hpp"
 
 #include <algorithm>
@@ -112,106 +111,6 @@ std::string material(Connection &db, const std::string &owner, const std::string
         {owner, value, support::sha256(body), type, std::int64_t(body.size()), blob(body), seq});
     return value;
 }
-std::string render_prompt(const std::string &source,
-                          const std::map<std::string, std::string> &variables) {
-    std::string result;
-    std::size_t start = 0;
-    while (true) {
-        const auto open = source.find("{{", start);
-        if (open == std::string::npos) {
-            result += source.substr(start);
-            break;
-        }
-        result += source.substr(start, open - start);
-        const auto close = source.find("}}", open + 2);
-        if (close == std::string::npos)
-            throw std::runtime_error("prompt_template_invalid");
-        const auto key = source.substr(open + 2, close - open - 2);
-        auto value = variables.find(key);
-        if (value == variables.end())
-            throw std::runtime_error("prompt_variable_missing");
-        result += value->second;
-        start = close + 2;
-    }
-    return result;
-}
-
-struct Span {
-    std::string key, text;
-    std::size_t start = 0;
-    bool question = false;
-};
-std::vector<Span> spans(const std::string &source) {
-    std::vector<Span> out;
-    std::size_t start = 0;
-    int counter = 0;
-    for (std::size_t at = 0; at < source.size();) {
-        std::size_t delimiter = 0;
-        for (const auto &mark : {std::string("。"), std::string("！"), std::string("？"),
-                                 std::string("?"), std::string("!"), std::string("\n")})
-            if (source.compare(at, mark.size(), mark) == 0) {
-                delimiter = mark.size();
-                break;
-            }
-        if (!delimiter) {
-            ++at;
-            continue;
-        }
-        auto end = at + delimiter;
-        std::size_t begin = start;
-        while (begin < end && std::isspace(static_cast<unsigned char>(source[begin])))
-            ++begin;
-        while (end > begin && std::isspace(static_cast<unsigned char>(source[end - 1])))
-            --end;
-        if (end > begin) {
-            auto value = source.substr(begin, end - begin);
-            bool question = value.ends_with("？") || value.ends_with("?") ||
-                            value.ends_with("吗。") || value.ends_with("呢。") ||
-                            value.ends_with("吗") || value.ends_with("呢");
-            out.push_back({"s" + std::to_string(++counter), value, begin, question});
-        }
-        at += delimiter;
-        start = at;
-    }
-    if (start < source.size()) {
-        while (start < source.size() && std::isspace(static_cast<unsigned char>(source[start])))
-            ++start;
-        if (start < source.size())
-            out.push_back({"s" + std::to_string(++counter), source.substr(start), start, false});
-    }
-    return out;
-}
-struct Prompt {
-    std::string key;
-    std::int64_t version;
-    std::string system, user;
-    Json schema;
-    int max_tokens;
-    bool enable_thinking;
-    int reasoning_budget;
-};
-Prompt prompt(Connection &db, const std::string &key) {
-    auto row = q(db,
-                 "SELECT "
-                 "Version,SystemPrompt,UserPrompt,OutputSchemaJson,MaxOutputTokens,EnableThinking,"
-                 "ReasoningBudget "
-                 "FROM "
-                 "Prompt WHERE SourceKey=?1 ORDER BY Version DESC LIMIT 1",
-                 {key});
-    if (!row.step())
-        throw RequestError(503, "model_prompt_not_configured");
-    const bool thinking = row.column_integer(5) != 0;
-    if (thinking && !row.column_text(6))
-        throw RequestError(503, "model_reasoning_budget_missing");
-    return {key,
-            row.column_integer(0),
-            *row.column_text(1),
-            *row.column_text(2),
-            Json::parse(*row.column_text(3)),
-            int(row.column_integer(4)),
-            thinking,
-            thinking ? int(row.column_integer(6)) : 0};
-}
 Json job_row(Statement &r) {
     Json value = {{"job_id", *r.column_text(0)},       {"kind", *r.column_text(1)},
                   {"status", *r.column_text(2)},       {"phase", *r.column_text(3)},
@@ -220,6 +119,8 @@ Json job_row(Statement &r) {
     value["error_code"] = r.column_text(7) ? Json(*r.column_text(7)) : Json(nullptr);
     value["error_detail"] = r.column_text(8) ? Json(*r.column_text(8)) : Json(nullptr);
     value["source_actor_entity_id"] = r.column_text(10) ? Json(*r.column_text(10)) : Json(nullptr);
+    if (r.column_text(11))
+        value["memory_id"] = *r.column_text(11);
     if (auto result = r.column_text(9)) {
         value["result"] = Json::parse(*result);
         if (value["result"].contains("memory_ids") && !value["result"]["memory_ids"].empty())
@@ -227,26 +128,28 @@ Json job_row(Statement &r) {
     }
     return value;
 }
-const std::string job_columns = "job_id,kind,status,phase,created_at,done_count,total_count,error_"
-                                "code,error_detail,result_json,source_actor_entity_id";
+const std::string job_columns =
+    "job_id,kind,status,phase,created_at,done_count,total_count,error_"
+    "code,error_detail,result_json,source_actor_entity_id,target_memory_id";
 } // namespace
 
 struct MemoryService::Impl {
     std::string path;
     storage::Repository repository;
-    models::Gateway &models;
+    embedding::Encoder &models;
     Connection anchor;
     std::mutex mutex;
     std::condition_variable_any wake;
     std::jthread worker;
     std::atomic<bool> healthy{true};
-    Impl(std::string p, models::Gateway &m)
+    Impl(std::string p, embedding::Encoder &m)
         : path(std::move(p)), repository(path), models(m), anchor(path) {
         Connection &db = anchor;
         run(db,
             "UPDATE processing_job SET "
             "status='failed',error_code='processing_interrupted',error_detail='The previous "
-            "process ended before completing this job.',updated_at=?1 WHERE status='running'",
+            "process ended before completing this job.',updated_at=?1 WHERE status='running' AND "
+            "kind='embedding'",
             {now()});
         worker = std::jthread([this](std::stop_token stop) { loop(stop); });
     }
@@ -258,23 +161,16 @@ struct MemoryService::Impl {
             "owner_id=?1 AND job_id=?2 AND status='running'",
             {owner, job, phase, done, total, now()});
     }
-    Json call(const Prompt &p, const std::map<std::string, std::string> &variables) {
-        const auto user = render_prompt(p.user, variables);
-        auto result = models.chat(p.system, user, p.schema, p.max_tokens, p.enable_thinking,
-                                  p.reasoning_budget);
-        validate_schema(p.schema, result);
-        return result;
-    }
     void loop(std::stop_token stop) {
         while (!stop.stop_requested()) {
-            std::string owner, job, kind;
+            std::string owner, job, memory;
             try {
                 {
                     Connection db{path};
                     bool has_queued = false;
                     {
-                        auto available =
-                            q(db, "SELECT 1 FROM processing_job WHERE status='queued' LIMIT 1");
+                        auto available = q(db, "SELECT 1 FROM processing_job WHERE status='queued' "
+                                               "AND kind='embedding' LIMIT 1");
                         has_queued = available.step();
                     }
                     if (!has_queued) {
@@ -283,12 +179,14 @@ struct MemoryService::Impl {
                         continue;
                     }
                     db.begin();
-                    auto row = q(db, "SELECT owner_id,job_id,kind FROM processing_job WHERE "
-                                     "status='queued' ORDER BY created_at,job_id LIMIT 1");
+                    auto row = q(
+                        db,
+                        "SELECT owner_id,job_id,target_memory_id FROM processing_job WHERE "
+                        "status='queued' AND kind='embedding' ORDER BY created_at,job_id LIMIT 1");
                     if (row.step()) {
                         const auto claimed_owner = *row.column_text(0),
                                    claimed_job = *row.column_text(1),
-                                   claimed_kind = *row.column_text(2);
+                                   claimed_memory = *row.column_text(2);
                         run(db,
                             "UPDATE processing_job SET "
                             "status='running',phase='preparing',updated_at=?3 WHERE owner_id=?1 "
@@ -297,7 +195,7 @@ struct MemoryService::Impl {
                         db.commit();
                         owner = claimed_owner;
                         job = claimed_job;
-                        kind = claimed_kind;
+                        memory = claimed_memory;
                     } else
                         db.rollback();
                 }
@@ -306,8 +204,7 @@ struct MemoryService::Impl {
                     wake.wait_for(lock, stop, 1s, [] { return false; });
                     continue;
                 }
-                const auto result =
-                    kind == "ingest" ? process_ingest(owner, job) : process_reflect(owner, job);
+                const auto result = process_index(owner, job, memory);
                 const bool partial =
                     result.contains("unresolved") && !result.at("unresolved").empty();
                 Connection db{path};
@@ -350,7 +247,7 @@ struct MemoryService::Impl {
     }
     void ensure_surface_rule(const std::string &predicate) {
         if (predicate.empty() || predicate.size() > 240)
-            throw std::runtime_error("predicate_invalid");
+            throw RequestError(400, "predicate_invalid");
         const auto key = "surface/" + predicate;
         Connection db{path};
         auto existing = q(db,
@@ -381,294 +278,33 @@ struct MemoryService::Impl {
                   ". Roles retain the source meaning; no additional logical axioms are implied."},
              {"slots", slots}});
     }
-    Json process_ingest(const std::string &owner, const std::string &job) {
-        std::string mid, source, speaker, author;
+    Json process_index(const std::string &owner, const std::string &job,
+                       const std::string &memory) {
         std::optional<std::string> authored;
-        Prompt normalizer, framer, verifier;
         {
-            Connection read{path};
+            Connection db{path};
             auto row =
-                q(read,
-                  "SELECT "
-                  "j.input_material_id,m.inline_bytes,j.source_actor_entity_id,j.source_author,j."
-                  "authored_on FROM processing_job j JOIN material m ON m.owner_id=j.owner_id AND "
-                  "m.material_id=j.input_material_id WHERE j.owner_id=?1 AND j.job_id=?2",
+                q(db, "SELECT authored_on FROM processing_job WHERE owner_id=?1 AND job_id=?2",
                   {owner, job});
             if (!row.step())
-                throw std::runtime_error("job_source_missing");
-            mid = *row.column_text(0);
-            source = *row.column_text(1);
-            speaker = *row.column_text(2);
-            author = row.column_text(3).value_or("");
-            authored = row.column_text(4);
-            normalizer = prompt(read, "memory.identify");
-            framer = prompt(read, "memory.structure");
-            verifier = prompt(read, "memory.verify");
+                throw RequestError(404, "job_not_found");
+            authored = row.column_text(0);
         }
-        std::vector<Span> all = spans(source);
-        std::map<std::string, Span> available;
-        std::string rendered;
-        Json unresolved = Json::array();
-        for (const auto &span : all) {
-            if (span.question) {
-                unresolved.push_back({{"evidence_id", span.key},
-                                      {"reason", "question_not_asserted"},
-                                      {"text", span.text}});
-                continue;
-            }
-            available.emplace(span.key, span);
-            rendered += '[' + span.key + "] " + span.text + '\n';
-        }
-        if (rendered.empty())
-            return {
-                {"memory_ids", Json::array()}, {"unresolved", unresolved}, {"material_id", mid}};
-        update(owner, job, "identifying", 0, 0);
-        auto notes = call(normalizer, {{"source_lines", rendered}});
-        {
-            Connection db{path};
-            run(db,
-                "UPDATE processing_job SET "
-                "prompt_key=?3,prompt_version=?4,model_id=?5,model_hash=?6 WHERE owner_id=?1 AND "
-                "job_id=?2",
-                {owner, job, normalizer.key, normalizer.version, models.chat_model(),
-                 models.chat_hash()});
-        }
-        const auto &memories = notes.at("memories");
-        Json memory_ids = Json::array(), runs = Json::array();
-        std::int64_t done = 0;
-        for (const auto &key : notes.at("unresolved_ids")) {
-            const auto k = key.get<std::string>();
-            if (!available.contains(k))
-                throw std::runtime_error("model_evidence_invalid");
-            unresolved.push_back({{"evidence_id", k},
-                                  {"reason", "model_unresolved"},
-                                  {"text", available.at(k).text}});
-        }
-        std::set<std::string> covered;
-        for (const auto &note : memories)
-            for (const auto &ref : note.at("evidence_ids"))
-                covered.insert(ref.get<std::string>());
-        for (const auto &ref : notes.at("unresolved_ids"))
-            covered.insert(ref.get<std::string>());
-        for (const auto &[key, span] : available)
-            if (!covered.contains(key))
-                unresolved.push_back({{"evidence_id", key},
-                                      {"reason", "model_span_not_accounted_for"},
-                                      {"text", span.text}});
-        std::string acquisition;
-        {
-            Connection db{path};
-            db.begin();
-            auto seq = begin_change(db, owner, "job/" + job + "/acquisition", "acquire_source");
-            acquisition = id(db);
-            run(db,
-                "INSERT INTO "
-                "acquisition(owner_id,acquisition_id,material_id,source_actor_entity_id,source_"
-                "namespace,external_key,created_seq,authored_on) "
-                "VALUES(?1,?2,?3,?4,'ingest_job',?5,?6,?7)",
-                {owner, acquisition, mid, speaker, job, seq,
-                 authored ? Value(*authored) : Value(nullptr)});
-            commit(db, owner);
-        }
-        for (const auto &note : memories) {
-            ++done;
-            update(owner, job, "structuring", done - 1, std::int64_t(memories.size()));
-            const auto statement = text(note, "statement");
-            Json evidence = Json::array();
-            std::string original;
-            for (const auto &ref : note.at("evidence_ids")) {
-                const auto k = ref.get<std::string>();
-                if (!available.contains(k))
-                    throw std::runtime_error("model_evidence_invalid");
-                const auto &span = available.at(k);
-                evidence.push_back({{"quote", span.text}, {"byte_start", span.start}});
-                original += span.text + '\n';
-            }
-            if (evidence.empty())
-                throw std::runtime_error("model_evidence_required");
-            try {
-                auto parsed = call(framer, {{"statement", statement}, {"evidence", original}});
-                runs.push_back({{"statement", statement},
-                                {"structured", parsed},
-                                {"prompt_key", framer.key},
-                                {"prompt_version", framer.version}});
-                Json candidates = parsed.at("frames");
-                for (std::size_t i = 0; i < candidates.size(); ++i)
-                    candidates[i]["frame_id"] = "f" + std::to_string(i + 1);
-                Json verified{{"checks", Json::array()}};
-                for (std::size_t i = 0; i < candidates.size(); ++i) {
-                    update(owner, job, "verifying", std::int64_t(i),
-                           std::int64_t(candidates.size()));
-                    const auto part =
-                        call(verifier, {{"evidence", original},
-                                        {"frames", Json::array({candidates[i]}).dump()}});
-                    for (const auto &check : part.at("checks"))
-                        verified["checks"].push_back(check);
-                }
-                runs.back()["verification"] = {{"prompt_key", verifier.key},
-                                               {"prompt_version", verifier.version},
-                                               {"result", verified}};
-                std::map<std::string, Json> checked;
-                for (const auto &check : verified.at("checks")) {
-                    const auto key = text(check, "frame_id");
-                    if (!checked.emplace(key, check).second)
-                        throw std::runtime_error("model_verification_duplicate");
-                }
-                if (checked.size() != candidates.size())
-                    throw std::runtime_error("model_verification_incomplete");
-                Json accepted = Json::array();
-                for (const auto &frame : candidates) {
-                    const auto key = frame.at("frame_id").get<std::string>();
-                    if (!checked.contains(key))
-                        throw std::runtime_error("model_verification_reference_invalid");
-                    const auto &check = checked.at(key);
-                    if (check.at("verdict") == "supported")
-                        accepted.push_back(frame);
-                    else
-                        unresolved.push_back(
-                            {{"statement", statement},
-                             {"frame", frame},
-                             {"reason",
-                              "model_semantics_" + check.at("verdict").get<std::string>()},
-                             {"evidence_ids", note.at("evidence_ids")}});
-                }
-                parsed["frames"] = accepted;
-                for (auto &frame : parsed.at("frames")) {
-                    Json roles = Json::array();
-                    for (const auto &name :
-                         {"actor", "object", "recipient", "sender", "reporter", "place"})
-                        if (frame.contains(name) && !frame.at(name).is_null())
-                            roles.push_back({{"role", name},
-                                             {"kind", frame.at(name).at("kind")},
-                                             {"value", frame.at(name).at("value")}});
-                    for (const auto &name : {"value", "time"})
-                        if (frame.contains(name) && !frame.at(name).is_null())
-                            roles.push_back(
-                                {{"role", name}, {"kind", "text"}, {"value", frame.at(name)}});
-                    frame["roles"] = roles;
-                }
-                Json entities = Json::array({{{"ref", "source_author"}, {"entity_id", speaker}}});
-                if (author != "@self" && !author.empty())
-                    entities[0]["name"] = author;
-                std::map<std::pair<std::string, std::string>, std::string> local_entities;
-                Json components = Json::array(), bindings = Json::array();
-                int index = 0;
-                for (const auto &frame : parsed.at("frames")) {
-                    const auto predicate = text(frame, "predicate");
-                    if (predicate == "认为" || predicate == "评价") {
-                        const bool has_value =
-                            std::any_of(frame.at("roles").begin(), frame.at("roles").end(),
-                                        [](const auto &r) { return r.at("role") == "value"; });
-                        if (!has_value)
-                            throw std::runtime_error("model_evaluation_value_missing");
-                    }
-                    if (predicate == "收到" || predicate == "购买" || predicate == "赠送") {
-                        const bool has_object =
-                            std::any_of(frame.at("roles").begin(), frame.at("roles").end(),
-                                        [](const auto &r) { return r.at("role") == "object"; });
-                        if (!has_object)
-                            throw std::runtime_error("model_action_object_missing");
-                    }
-                    if (predicate == "年龄" || predicate == "年满" || predicate == "岁数") {
-                        const bool has_age = std::any_of(
-                            frame.at("roles").begin(), frame.at("roles").end(), [](const auto &r) {
-                                return r.at("role") == "value" || r.at("role") == "object";
-                            });
-                        if (!has_age)
-                            throw std::runtime_error("model_age_value_missing");
-                    }
-                    ensure_surface_rule(predicate);
-                    const auto ref = "f" + std::to_string(++index);
-                    bindings.push_back(
-                        {{"ref", ref}, {"scope", "applicability"}, {"description", statement}});
-                    Json roles = Json::array();
-                    bool actor = false;
-                    for (const auto &role : frame.at("roles")) {
-                        const auto name = text(role, "role"), kind = text(role, "kind"),
-                                   value = text(role, "value");
-                        if (name == "actor")
-                            actor = true;
-                        const bool literal = name == "time" || name == "value";
-                        Json target;
-                        if (literal)
-                            target = value;
-                        else if (kind == "unknown")
-                            target = nullptr;
-                        else if (value == "@source_author")
-                            target = {{"entity", "source_author"}};
-                        else {
-                            if (kind == "person" && original.find(value) == std::string::npos)
-                                throw std::runtime_error("model_entity_not_grounded");
-                            const auto key = std::make_pair(kind, value);
-                            auto found = local_entities.find(key);
-                            if (found == local_entities.end()) {
-                                const auto eid = "e" + std::to_string(local_entities.size() + 1);
-                                local_entities.emplace(key, eid);
-                                entities.push_back({{"ref", eid}, {"kind", kind}, {"name", value}});
-                                found = local_entities.find(key);
-                            }
-                            target = {{"entity", found->second}};
-                        }
-                        roles.push_back({{"slot", literal ? "argument" : "role"},
-                                         {"role", name},
-                                         {"target", target}});
-                    }
-                    if (!actor)
-                        throw std::runtime_error("model_actor_missing");
-                    components.push_back({{"ref", ref},
-                                          {"binding", ref},
-                                          {"kind", "relation"},
-                                          {"rule", "surface/" + predicate},
-                                          {"rule_version", 1},
-                                          {"modality", frame.at("modality")},
-                                          {"negated", frame.at("negated")},
-                                          {"roles", roles},
-                                          {"evidence", evidence}});
-                }
-                if (components.empty())
-                    throw std::runtime_error("model_structure_empty");
-                auto stored = repository.write_memory(
-                    owner, {{"operation_key", "job/" + job + "/memory/" + std::to_string(done)},
-                            {"source", {{"acquisition_id", acquisition}}},
-                            {"entities", entities},
-                            {"bindings", bindings},
-                            {"components", components}});
-                const auto memory = stored.at("memory_id").get<std::string>();
-                memory_ids.push_back(memory);
-                annotate_life(owner, memory, authored);
-                update(owner, job, "embedding", done - 1, std::int64_t(memories.size()));
-                embed_memory(owner, memory, "job/" + job + "/vectors/" + std::to_string(done));
-            } catch (const std::exception &error) {
-                unresolved.push_back({{"statement", statement},
-                                      {"reason", std::string(error.what()).substr(0, 500)},
-                                      {"evidence_ids", note.at("evidence_ids")}});
-            }
-            {
-                Connection db{path};
-                run(db,
-                    "UPDATE processing_job SET "
-                    "result_json=?3,done_count=?4,total_count=?5,updated_at=?6 WHERE owner_id=?1 "
-                    "AND job_id=?2",
-                    {owner, job,
-                     Json{{"memory_ids", memory_ids},
-                          {"unresolved", unresolved},
-                          {"model_runs", runs}}
-                         .dump(),
-                     done, std::int64_t(memories.size()), now()});
-            }
-        }
-        return {{"memory_ids", memory_ids},
-                {"unresolved", unresolved},
-                {"model_runs", runs},
-                {"material_id", mid}};
+        update(owner, job, "annotating", 0, 1);
+        annotate_life(owner, memory, authored);
+        update(owner, job, "embedding", 0, 1);
+        embed_memory(owner, memory, "job/" + job + "/vectors");
+        update(owner, job, "done", 1, 1);
+        return {{"memory_ids", Json::array({memory})},
+                {"index_status", "ready"},
+                {"profile_id", models.profile_id()}};
     }
     void embed_memory(const std::string &, const std::string &, const std::string &);
     void annotate_life(const std::string &, const std::string &,
                        const std::optional<std::string> &);
-    Json process_reflect(const std::string &, const std::string &);
 };
 
-MemoryService::MemoryService(std::string path, models::Gateway &models)
+MemoryService::MemoryService(std::string path, embedding::Encoder &models)
     : impl_(std::make_unique<Impl>(std::move(path), models)) {}
 MemoryService::~MemoryService() { stop(); }
 bool MemoryService::healthy() const { return impl_->healthy.load(); }
@@ -679,96 +315,191 @@ void MemoryService::stop() {
         impl_->worker.join();
     }
 }
-Json MemoryService::ingest(const std::string &owner, const Json &input) {
+/** 接收上游结构化关系；后端分配引用并原子保存内容与索引任务，不进行语义提取。
+ * 开发 App：Codex；模型：GPT-6；模型 ID 无法确认。
+ */
+Json MemoryService::write_memory(const std::string &owner, const Json &input) {
     if (!healthy())
         throw RequestError(503, "worker_unavailable");
-    keys(input,
-         {"operation_key", "text", "source_author", "authored_on", "source_actor_entity_id"});
-    const auto operation = text(input, "operation_key"), source = text(input, "text"),
-               author = text(input, "source_author");
-    if (!impl_->models.status().at("extraction").at("configured").get<bool>())
-        throw RequestError(503, "model_not_configured");
-    Value authored = nullptr;
-    if (input.contains("authored_on") && !input["authored_on"].is_null()) {
-        const auto d = text(input, "authored_on");
-        auto parsed = domain::parse_calendar(d);
-        if (!parsed || parsed->precision != "day")
-            throw RequestError(400, "date_invalid");
-        authored = d;
-    }
-    Connection db{impl_->path};
-    db.begin();
-    const auto hash = support::sha256(input.dump());
-    auto existing =
-        q(db,
-          "SELECT job_id,request_sha256 FROM processing_job WHERE owner_id=?1 AND operation_key=?2",
-          {owner, operation});
-    if (existing.step()) {
-        if (existing.column_text(1) != hash)
-            throw RequestError(409, "operation_key_conflict");
-        return job(owner, *existing.column_text(0));
-    }
-    const auto jobid = id(db);
-    auto seq = begin_change(db, owner, "job/" + operation + "/input", "ingest_input");
-    const auto mid = material(db, owner, source, "text/plain; charset=utf-8", seq);
-    const auto self = str(q(db, "SELECT self_entity_id FROM subject WHERE subject_id=?1", {owner}));
-    const bool known = input.contains("source_actor_entity_id");
-    const auto speaker = known               ? text(input, "source_actor_entity_id")
-                         : author == "@self" ? self
-                                             : id(db);
-    if (known) {
-        if (num(q(
-                db,
-                "SELECT count(*) FROM entity WHERE owner_id=?1 AND entity_id=?2 AND kind='person'",
-                {owner, speaker})) != 1)
-            throw RequestError(404, "source_actor_not_found");
-        if (author == "@self" && speaker != self)
+    keys(input, {"operation_key", "source", "relations"});
+    const auto operation = text(input, "operation_key");
+    const auto &source = input.at("source");
+    keys(source, {"text", "author", "actor_entity_id", "actor_identity", "authored_on", "namespace",
+                  "key"});
+    const auto original = text(source, "text"), author = text(source, "author");
+    const auto self = impl_->repository.get_store(owner).at("self_entity_id").get<std::string>();
+    Json entities = Json::array();
+    Json speaker{{"ref", "source_author"}, {"kind", "person"}};
+    if (source.contains("actor_entity_id") && source.contains("actor_identity"))
+        throw RequestError(400, "source_identity_mixed");
+    if (source.contains("actor_identity")) {
+        if (author == "@self")
             throw RequestError(400, "source_actor_conflict");
-    } else if (author != "@self") {
-        run(db,
-            "INSERT INTO entity(owner_id,entity_id,kind,resolution_state,created_seq) "
-            "VALUES(?1,?2,'person','local',?3)",
-            {owner, speaker, seq});
+        const auto &identity = source.at("actor_identity");
+        keys(identity, {"namespace", "key"});
+        speaker["identity_namespace"] = text(identity, "namespace");
+        speaker["identity_key"] = text(identity, "key");
+    } else if (source.contains("actor_entity_id")) {
+        const auto eid = text(source, "actor_entity_id");
+        if (author == "@self" && eid != self)
+            throw RequestError(400, "source_actor_conflict");
+        speaker["entity_id"] = eid;
+    } else if (author == "@self")
+        speaker["entity_id"] = self;
+    if (author != "@self")
+        speaker["name"] = author;
+    entities.push_back(speaker);
+    Json saved_source{{"text", original},
+                      {"namespace", source.value("namespace", std::string("structured_api"))},
+                      {"key", source.value("key", operation)},
+                      {"speaker_ref", "source_author"}};
+    if (source.contains("authored_on") && !source["authored_on"].is_null()) {
+        auto date = domain::parse_calendar(text(source, "authored_on"));
+        if (!date || date->precision != "day")
+            throw RequestError(400, "date_invalid");
+        saved_source["authored_on"] = domain::format_date(date->earliest);
     }
-    const auto time = now();
-    run(db,
-        "INSERT INTO "
-        "processing_job(owner_id,job_id,operation_key,request_sha256,kind,status,phase,input_"
-        "material_id,source_actor_entity_id,source_author,authored_on,created_at,updated_at) "
-        "VALUES(?1,?2,?3,?4,'ingest','queued','queued',?5,?6,?7,?8,?9,?9)",
-        {owner, jobid, operation, hash, mid, speaker, author, authored, time});
-    commit(db, owner);
+    if (!input.contains("relations") || !input["relations"].is_array() ||
+        input["relations"].empty())
+        throw RequestError(400, "relations_required");
+    const std::set<std::string> kinds{"person", "object", "place", "concept"};
+    const std::set<std::string> modes{"asserted", "reported",    "planned",
+                                      "imagined", "conditional", "undetermined"};
+    std::map<std::string, std::pair<std::string, Json>> mentions;
+    auto target = [&](const Json &value) -> Json {
+        if (value.is_null())
+            return nullptr;
+        if (value.is_string()) {
+            if (value == "@owner")
+                return {{"entity", "self"}};
+            if (value != "@source_author")
+                throw RequestError(400, "entity_reference_invalid");
+            return {{"entity", "source_author"}};
+        }
+        keys(value, {"entity_id", "identity", "kind", "label", "ref"});
+        if ((value.contains("ref") &&
+             (value.contains("entity_id") || value.contains("identity"))) ||
+            (value.contains("entity_id") && value.contains("identity")))
+            throw RequestError(400, "entity_reference_mixed");
+        if (value.contains("kind") && !kinds.contains(text(value, "kind")))
+            throw RequestError(400, "entity_kind_invalid");
+        Json entity;
+        std::string key;
+        if (value.contains("entity_id")) {
+            const auto eid = text(value, "entity_id");
+            entity["entity_id"] = eid;
+            key = "id/" + eid;
+            if (value.contains("kind"))
+                entity["kind"] = text(value, "kind");
+            if (value.contains("label"))
+                entity["name"] = text(value, "label");
+        } else if (value.contains("identity")) {
+            const auto &identity = value.at("identity");
+            keys(identity, {"namespace", "key"});
+            const auto kind = text(value, "kind"), ns = text(identity, "namespace"),
+                       external = text(identity, "key");
+            entity = {{"kind", kind}, {"identity_namespace", ns}, {"identity_key", external}};
+            if (value.contains("label"))
+                entity["name"] = text(value, "label");
+            key = "external/" + Json::array({ns, external}).dump();
+        } else {
+            const auto kind = text(value, "kind"), label = text(value, "label");
+            entity = {{"kind", kind}, {"name", label}};
+            key = value.contains("ref") ? "ref/" + text(value, "ref")
+                                        : "mention/" + Json::array({kind, label}).dump();
+        }
+        auto found = mentions.find(key);
+        if (found != mentions.end()) {
+            if (found->second.second != entity)
+                throw RequestError(400, "entity_reference_conflict");
+            return {{"entity", found->second.first}};
+        }
+        const auto local = "entity_" + std::to_string(mentions.size() + 1);
+        mentions.emplace(key, std::make_pair(local, entity));
+        entity["ref"] = local;
+        entities.push_back(entity);
+        return {{"entity", local}};
+    };
+    Json components = Json::array(), bindings = Json::array(), rules = Json::array();
+    std::set<std::string> registered;
+    for (const auto &relation : input.at("relations")) {
+        keys(relation, {"predicate", "actor", "object", "recipient", "sender", "reporter", "place",
+                        "value", "time", "negated", "modality", "evidence"});
+        const auto predicate = text(relation, "predicate"), mode = text(relation, "modality");
+        if (predicate.size() > 240)
+            throw RequestError(400, "predicate_invalid");
+        if (!modes.contains(mode))
+            throw RequestError(400, "modality_invalid");
+        if (!relation.contains("actor"))
+            throw RequestError(400, "actor_required");
+        if (!relation.contains("negated") || !relation["negated"].is_boolean())
+            throw RequestError(400, "boolean_required:negated");
+        if (!relation.contains("evidence") || !relation["evidence"].is_array() ||
+            relation["evidence"].empty())
+            throw RequestError(400, "evidence_required");
+        const auto ref = "relation_" + std::to_string(components.size() + 1);
+        Json roles = Json::array();
+        for (const auto &name : {"actor", "object", "recipient", "sender", "reporter", "place"})
+            if (relation.contains(name))
+                roles.push_back(
+                    {{"slot", "role"}, {"role", name}, {"target", target(relation.at(name))}});
+        for (const auto &name : {"value", "time"})
+            if (relation.contains(name)) {
+                const auto value =
+                    relation.at(name).is_null() ? Json(nullptr) : Json(text(relation, name));
+                roles.push_back({{"slot", "argument"}, {"role", name}, {"target", value}});
+            }
+        bindings.push_back({{"ref", ref}, {"scope", "applicability"}});
+        components.push_back({{"ref", ref},
+                              {"binding", ref},
+                              {"kind", "relation"},
+                              {"rule", "surface/" + predicate},
+                              {"rule_version", 1},
+                              {"modality", mode},
+                              {"negated", relation.at("negated")},
+                              {"roles", roles},
+                              {"evidence", relation.at("evidence")}});
+        if (registered.insert(predicate).second) {
+            Json slots = Json::array();
+            for (const auto &name : {"actor", "object", "recipient", "sender", "reporter", "place"})
+                slots.push_back({{"name", name},
+                                 {"kind", "role"},
+                                 {"target_type", "entity"},
+                                 {"min", std::string(name) == "actor" ? 1 : 0},
+                                 {"max", 1}});
+            for (const auto &name : {"value", "time"})
+                slots.push_back({{"name", name},
+                                 {"kind", "argument"},
+                                 {"target_type", "text"},
+                                 {"min", 0},
+                                 {"max", 1}});
+            rules.push_back({{"key", "surface/" + predicate},
+                             {"version", 1},
+                             {"kind", "relation"},
+                             {"definition", "Surface expression: " + predicate +
+                                                ". Roles retain the source meaning; no additional "
+                                                "logical axioms are implied."},
+                             {"slots", slots}});
+        }
+    }
+    auto result = impl_->repository.write_memory(owner,
+                                                 {{"operation_key", operation},
+                                                  {"source", saved_source},
+                                                  {"entities", entities},
+                                                  {"bindings", bindings},
+                                                  {"components", components},
+                                                  {"rules", rules}},
+                                                 true);
     impl_->wake.notify_all();
-    return job(owner, jobid);
+    return result;
 }
-Json MemoryService::reflect(const std::string &owner, const Json &input) {
+Json MemoryService::reindex(const std::string &owner, const std::string &memory,
+                            const Json &input) {
     if (!healthy())
         throw RequestError(503, "worker_unavailable");
-    keys(input, {"operation_key"});
-    const auto op = text(input, "operation_key");
-    if (!impl_->models.status().at("extraction").at("configured").get<bool>())
-        throw RequestError(503, "model_not_configured");
-    Connection db{impl_->path};
-    impl_->repository.get_store(owner);
-    db.begin();
-    auto existing =
-        q(db, "SELECT job_id,kind FROM processing_job WHERE owner_id=?1 AND operation_key=?2",
-          {owner, op});
-    if (existing.step()) {
-        if (existing.column_text(1) != "reflect")
-            throw RequestError(409, "operation_key_conflict");
-        return job(owner, *existing.column_text(0));
-    }
-    const auto jid = id(db);
-    const auto time = now();
-    run(db,
-        "INSERT INTO "
-        "processing_job(owner_id,job_id,operation_key,request_sha256,kind,status,phase,created_at,"
-        "updated_at) VALUES(?1,?2,?3,?4,'reflect','queued','queued',?5,?5)",
-        {owner, jid, op, support::sha256(input.dump()), time});
-    db.commit();
+    const auto result = impl_->repository.queue_index(owner, memory, input);
     impl_->wake.notify_all();
-    return job(owner, jid);
+    return job(owner, result.at("job_id").get<std::string>());
 }
 Json MemoryService::jobs(const std::string &owner, std::int64_t offset, std::int64_t limit) const {
     if (offset < 0 || limit < 1 || limit > 100)
@@ -854,15 +585,25 @@ Projection project_component(const Json &component, const Json &detail, const st
     return result;
 }
 std::pair<std::string, std::string> embedding_registration(Connection &db,
-                                                           models::Gateway &models) {
+                                                           embedding::Encoder &models) {
+    const auto profile = models.profile_id();
+    if (profile.empty())
+        throw RequestError(503, "embedding_not_configured");
+    auto row = q(db,
+                 "SELECT "
+                 "p.space_id,s.model_artifact_sha256,s.dimension,p.context_limit,s.pooling,s."
+                 "normalization,s.distance_metric "
+                 "FROM embedding_profile p JOIN embedding_space s ON s.space_id=p.space_id WHERE "
+                 "p.profile_id=?1",
+                 {profile});
+    if (!row.step())
+        throw RequestError(503, "embedding_profile_not_configured");
     const auto hash = models.embedding_hash();
-    const auto key = "embeddinggemma/" + hash;
-    auto old = q(
-        db, "SELECT profile_id,space_id FROM embedding_profile WHERE profile_key=?1 AND version=1",
-        {key});
-    if (old.step())
-        return {*old.column_text(0), *old.column_text(1)};
-    throw RequestError(503, "embedding_profile_not_configured");
+    if (row.column_text(1) != hash || row.column_integer(2) != models.dimensions() ||
+        row.column_integer(3) != models.context_size() || row.column_text(4) != "mean" ||
+        row.column_text(5) != "L2" || row.column_text(6) != "cosine")
+        throw RequestError(503, "embedding_profile_mismatch");
+    return {profile, *row.column_text(0)};
 }
 } // namespace
 
@@ -882,11 +623,21 @@ void MemoryService::Impl::embed_memory(const std::string &owner, const std::stri
         const auto prefix =
             str(q(registration, "SELECT document_prefix FROM embedding_profile WHERE profile_id=?1",
                   {profile}));
-        const auto encoded = models.embed(projection.text, prefix);
         Json deps = Json::array();
         for (const auto &[dep, ver] : projection.dependencies)
             deps.push_back({dep, ver});
         const auto digest = support::sha256(profile + deps.dump());
+        {
+            auto current =
+                q(registration,
+                  "SELECT 1 FROM component_embedding WHERE owner_id=?1 AND component_id=?2 "
+                  "AND component_revision=?3 AND profile_id=?4 AND dependency_digest=?5 AND "
+                  "valid_to_seq IS NULL",
+                  {owner, cid, revision, profile, digest});
+            if (current.step())
+                continue;
+        }
+        const auto encoded = models.embed(projection.text, prefix);
         Connection db{path};
         db.begin();
         if (num(q(db,
@@ -936,7 +687,9 @@ void MemoryService::Impl::embed_memory(const std::string &owner, const std::stri
 }
 
 Json MemoryService::search(const std::string &owner, const Json &input) {
-    keys(input, {"query", "limit", "entity_id", "modality", "negated"});
+    keys(input, {"query", "limit", "entity_id", "entity_identity", "modality", "negated"});
+    if (input.contains("entity_id") && input.contains("entity_identity"))
+        throw RequestError(400, "entity_reference_mixed");
     if (input.contains("negated") && !input["negated"].is_boolean())
         throw RequestError(400, "boolean_required:negated");
     if (input.contains("modality")) {
@@ -957,6 +710,20 @@ Json MemoryService::search(const std::string &owner, const Json &input) {
         str(q(db, "SELECT query_prefix FROM embedding_profile WHERE profile_id=?1", {profile}));
     const auto document_prefix =
         str(q(db, "SELECT document_prefix FROM embedding_profile WHERE profile_id=?1", {profile}));
+    Value entity_filter = nullptr;
+    if (input.contains("entity_id"))
+        entity_filter = text(input, "entity_id");
+    if (input.contains("entity_identity")) {
+        const auto &identity = input.at("entity_identity");
+        keys(identity, {"namespace", "key"});
+        auto entity = q(db,
+                        "SELECT entity_id FROM entity WHERE owner_id=?1 AND identity_namespace=?2 "
+                        "AND identity_key=?3",
+                        {owner, text(identity, "namespace"), text(identity, "key")});
+        if (!entity.step())
+            throw RequestError(404, "entity_not_found");
+        entity_filter = *entity.column_text(0);
+    }
     const auto vector = impl_->models.embed(query, query_prefix);
     auto values = q(
         db,
@@ -994,8 +761,7 @@ Json MemoryService::search(const std::string &owner, const Json &input) {
         "dr.component_revision=d.component_revision AND dr.valid_to_seq IS NULL)) ORDER BY "
         "round(similarity,2) DESC,uses DESC,event_latest DESC,last_used DESC,similarity "
         "DESC,e.component_id LIMIT ?4",
-        {owner, profile, vector_blob(vector.values), std::int64_t(limit),
-         input.contains("entity_id") ? Value(text(input, "entity_id")) : Value(nullptr),
+        {owner, profile, vector_blob(vector.values), std::int64_t(limit), entity_filter,
          input.contains("modality") ? Value(text(input, "modality")) : Value(nullptr),
          input.contains("negated") ? Value(std::int64_t(input["negated"].get<bool>()))
                                    : Value(nullptr)});
@@ -1545,332 +1311,6 @@ Json MemoryService::personality(const std::string &owner) const {
                                                {"status", *items.column_text(4)}});
     }
     return result;
-}
-
-Json MemoryService::Impl::process_reflect(const std::string &owner, const std::string &job) {
-    const auto self = repository.get_store(owner).at("self_entity_id").get<std::string>();
-    std::int64_t snapshot;
-    {
-        Connection db{path};
-        snapshot =
-            num(q(db, "SELECT current_change_seq FROM subject WHERE subject_id=?1", {owner}));
-    }
-    std::int64_t processed = 0, batches = 0;
-    while (true) {
-        std::int64_t previous = 0, cursor = 0;
-        std::string cursor_id;
-        Prompt instruction;
-        Json context = Json::array(), previous_items = Json::array(), bio;
-        std::map<std::string, std::pair<std::string, std::string>> quote_refs;
-        using Ref = std::tuple<std::string, std::int64_t, std::string>;
-        std::map<std::string, Ref> refs;
-        std::map<std::string, std::string> local_ids;
-        std::map<std::string, std::set<std::string>> source_materials;
-        bool has_more = false;
-        std::int64_t next_seq = 0;
-        std::string next_id;
-        {
-            Connection db{path};
-            instruction = prompt(db, "memory.reflect");
-            bio = biography_value(db, owner, self, snapshot);
-            auto head =
-                q(db,
-                  "SELECT "
-                  "revision,processed_seq,processed_component_id,prompt_key,prompt_version,source_"
-                  "snapshot_seq "
-                  "FROM personality_revision WHERE owner_id=?1 AND is_sealed=1 ORDER BY revision "
-                  "DESC LIMIT 1",
-                  {owner});
-            bool rebuild = false;
-            if (head.step()) {
-                previous = head.column_integer(0);
-                cursor = head.column_integer(1);
-                cursor_id = *head.column_text(2);
-                rebuild = head.column_text(3) != instruction.key ||
-                          head.column_integer(4) != instruction.version;
-                const auto prior_bio = biography_value(db, owner, self, head.column_integer(5));
-                rebuild = rebuild || prior_bio.at("status") != bio.at("status") ||
-                          prior_bio.at("birth_earliest") != bio.at("birth_earliest") ||
-                          prior_bio.at("birth_latest") != bio.at("birth_latest");
-                auto stale = q(db,
-                               "SELECT 1 FROM personality_evidence e JOIN component_revision r "
-                               "ON r.owner_id=e.owner_id AND r.component_id=e.component_id AND "
-                               "r.component_revision=e.component_revision "
-                               "JOIN memory_component c ON c.owner_id=r.owner_id AND "
-                               "c.component_id=r.component_id "
-                               "JOIN memory m ON m.owner_id=c.owner_id AND m.memory_id=c.memory_id "
-                               "WHERE e.owner_id=?1 AND e.revision=?2 AND (r.valid_to_seq IS NOT "
-                               "NULL OR m.retired_seq IS NOT NULL) LIMIT 1",
-                               {owner, previous});
-                rebuild = rebuild || stale.step();
-            }
-            if (rebuild) {
-                cursor = 0;
-                cursor_id.clear();
-            }
-            auto add_source = [&](const std::string &cid, std::int64_t rev,
-                                  const std::string &mid) {
-                const auto key = cid + ":" + std::to_string(rev);
-                if (local_ids.contains(key))
-                    return local_ids.at(key);
-                auto detail = repository.get_memory(owner, mid, snapshot);
-                auto found = std::find_if(
-                    detail["components"].begin(), detail["components"].end(), [&](const auto &c) {
-                        return c.at("component_id") == cid && c.at("component_revision") == rev;
-                    });
-                if (found == detail["components"].end())
-                    throw std::runtime_error("personality_source_changed");
-                auto local = "m" + std::to_string(refs.size() + 1);
-                refs.emplace(local, Ref{cid, rev, mid});
-                local_ids.emplace(key, local);
-                Json quotes = Json::array(), indexed_quotes = Json::array();
-                std::set<std::string> seen_quotes;
-                for (const auto &e : found->at("evidence")) {
-                    quotes.push_back(e.at("quote"));
-                    source_materials[local].insert(str(
-                        q(db, "SELECT sha256 FROM material WHERE owner_id=?1 AND material_id=?2",
-                          {owner, e.at("material_id").get<std::string>()})));
-                    for (const auto &span : spans(e.at("quote").get<std::string>()))
-                        if (seen_quotes.insert(span.text).second) {
-                            const auto qid =
-                                local + "q" + std::to_string(indexed_quotes.size() + 1);
-                            indexed_quotes.push_back({{"id", qid}, {"text", span.text}});
-                            quote_refs.emplace(qid, std::make_pair(local, span.text));
-                        }
-                }
-                context.push_back({{"id", local},
-                                   {"memory", project_component(*found, detail, self).text},
-                                   {"source_quotes", quotes},
-                                   {"quotes", indexed_quotes},
-                                   {"modality", found->at("modality")}});
-                return local;
-            };
-            if (previous && !rebuild) {
-                auto items =
-                    q(db,
-                      "SELECT item_id,kind,title,statement,status,event_quote,meaning_quote FROM "
-                      "personality_item "
-                      "WHERE owner_id=?1 AND revision=?2 ORDER BY item_id",
-                      {owner, previous});
-                while (items.step()) {
-                    Json ids = Json::array();
-                    auto ev = q(db,
-                                "SELECT e.component_id,e.component_revision,c.memory_id FROM "
-                                "personality_evidence e "
-                                "JOIN memory_component c ON c.owner_id=e.owner_id AND "
-                                "c.component_id=e.component_id "
-                                "WHERE e.owner_id=?1 AND e.revision=?2 AND e.item_id=?3 ORDER BY "
-                                "e.component_id",
-                                {owner, previous, *items.column_text(0)});
-                    while (ev.step())
-                        ids.push_back(add_source(*ev.column_text(0), ev.column_integer(1),
-                                                 *ev.column_text(2)));
-                    Json item{{"kind", *items.column_text(1)},
-                              {"title", *items.column_text(2)},
-                              {"statement", *items.column_text(3)},
-                              {"status", *items.column_text(4)},
-                              {"evidence_ids", ids}};
-                    if (items.column_text(5))
-                        item["event_quote"] = *items.column_text(5);
-                    if (items.column_text(6))
-                        item["meaning_quote"] = *items.column_text(6);
-                    previous_items.push_back(item);
-                }
-            }
-            auto rows = q(
-                db,
-                "SELECT c.component_id,r.component_revision,c.memory_id,r.valid_from_seq FROM "
-                "memory_component c "
-                "JOIN component_revision r ON r.owner_id=c.owner_id AND "
-                "r.component_id=c.component_id "
-                "JOIN memory m ON m.owner_id=c.owner_id AND m.memory_id=c.memory_id "
-                "WHERE c.owner_id=?1 AND r.valid_from_seq<=?3 AND (r.valid_to_seq IS NULL OR "
-                "r.valid_to_seq>?3) "
-                "AND (m.retired_seq IS NULL OR m.retired_seq>?3) AND c.kind IN "
-                "('relation','action','state') "
-                "AND (r.valid_from_seq>?4 OR (r.valid_from_seq=?4 AND c.component_id>?5)) AND "
-                "EXISTS("
-                "SELECT 1 FROM component_target t WHERE t.owner_id=c.owner_id AND "
-                "t.component_id=c.component_id "
-                "AND t.component_revision=r.component_revision AND t.entity_id=?2 "
-                "AND t.slot_kind IN ('role','target') AND coalesce(t.slot_symbol,'')<>'reporter') "
-                "ORDER BY r.valid_from_seq,c.component_id LIMIT 9",
-                {owner, self, snapshot, cursor, cursor_id});
-            int count = 0;
-            while (rows.step()) {
-                if (++count > 8) {
-                    has_more = true;
-                    break;
-                }
-                next_id = *rows.column_text(0);
-                next_seq = rows.column_integer(3);
-                add_source(next_id, rows.column_integer(1), *rows.column_text(2));
-                ++processed;
-            }
-            if (count == 0)
-                return {{"profile_updated", batches > 0},
-                        {"revision", previous},
-                        {"reason", previous ? "up_to_date" : "insufficient_self_evidence"},
-                        {"unresolved", Json::array()}};
-        }
-        update(owner, job, "reflecting", processed - 1, processed + (has_more ? 1 : 0));
-        auto model_context = context;
-        for (auto &entry : model_context)
-            entry.erase("source_quotes");
-        const auto selected = call(instruction, {{"memories", model_context.dump()},
-                                                 {"previous", previous_items.dump()},
-                                                 {"biography", bio.dump()}});
-        auto quote = [&](const Json &value) -> const std::pair<std::string, std::string> & {
-            if (!value.is_string() || !quote_refs.contains(value.get<std::string>()))
-                throw std::runtime_error("personality_quote_reference_invalid");
-            return quote_refs.at(value.get<std::string>());
-        };
-        Json output{{"claims", Json::array()}, {"core_memories", Json::array()}};
-        std::set<std::string> selected_statements;
-        for (const auto &qid : selected.at("self_statements")) {
-            const auto &[local, statement] = quote(qid);
-            if (!selected_statements.insert(statement).second)
-                continue;
-            output["claims"].push_back({{"title", statement},
-                                        {"statement", statement},
-                                        {"status", "supported"},
-                                        {"evidence_ids", Json::array({local})}});
-        }
-        for (const auto &hypothesis : selected.at("hypotheses")) {
-            Json ids = Json::array();
-            for (const auto &qid : hypothesis.at("quote_ids"))
-                ids.push_back(quote(qid).first);
-            output["claims"].push_back({{"title", text(hypothesis, "statement")},
-                                        {"statement", text(hypothesis, "statement")},
-                                        {"status", "hypothesis"},
-                                        {"evidence_ids", ids}});
-        }
-        for (const auto &core : selected.at("core_memories")) {
-            const auto &[event_id, event] = quote(core.at("event_quote_id"));
-            const auto &[meaning_id, meaning] = quote(core.at("meaning_quote_id"));
-            if (core.at("event_quote_id") == core.at("meaning_quote_id"))
-                throw std::runtime_error("personality_core_distinct_quotes_required");
-            bool same_source = false;
-            for (const auto &material : source_materials.at(event_id))
-                same_source = same_source || source_materials.at(meaning_id).contains(material);
-            if (!same_source)
-                throw std::runtime_error("personality_core_source_link_required");
-            output["core_memories"].push_back(
-                {{"title", event},
-                 {"statement", meaning},
-                 {"status", "supported"},
-                 {"evidence_ids", Json::array({event_id, meaning_id})},
-                 {"event_quote", event},
-                 {"meaning_quote", meaning}});
-        }
-        auto validate_entry = [&](const Json &entry, bool core) {
-            std::set<std::string> materials;
-            bool literal = false, event_literal = false, meaning_literal = false;
-            for (const auto &v : entry.at("evidence_ids")) {
-                const auto local = v.get<std::string>();
-                if (!refs.contains(local))
-                    throw std::runtime_error("personality_evidence_invalid");
-                materials.insert(source_materials.at(local).begin(),
-                                 source_materials.at(local).end());
-                for (const auto &c : context)
-                    if (c.at("id") == local)
-                        for (const auto &quote : c.at("source_quotes")) {
-                            const auto source = quote.get<std::string>();
-                            literal = literal ||
-                                      source.find(text(entry, "statement")) != std::string::npos;
-                            if (core) {
-                                event_literal =
-                                    event_literal ||
-                                    source.find(text(entry, "event_quote")) != std::string::npos;
-                                meaning_literal =
-                                    meaning_literal ||
-                                    source.find(text(entry, "meaning_quote")) != std::string::npos;
-                            }
-                        }
-            }
-            if (entry.at("status") == "supported" && !literal)
-                throw std::runtime_error("personality_self_quote_invalid");
-            if (entry.at("status") == "hypothesis" &&
-                (materials.size() < 2 || !text(entry, "statement").starts_with("这些记录提示")))
-                throw std::runtime_error("personality_independent_evidence_required");
-            if (core && (!event_literal || !meaning_literal || entry.at("status") != "supported"))
-                throw std::runtime_error("personality_core_meaning_required");
-        };
-        for (const auto &entry : output.at("claims"))
-            validate_entry(entry, false);
-        for (const auto &entry : output.at("core_memories"))
-            validate_entry(entry, true);
-        const auto model_hash = models.chat_hash();
-        Connection db{path};
-        db.begin();
-        if (num(q(db,
-                  "SELECT coalesce(max(revision),0) FROM personality_revision WHERE owner_id=?1",
-                  {owner})) != previous)
-            throw std::runtime_error("personality_revision_conflict");
-        for (const auto &[local, ref] : refs) {
-            (void)local;
-            const auto &[cid, rev, mid] = ref;
-            if (num(q(db,
-                      "SELECT count(*) FROM component_revision r JOIN memory m ON "
-                      "m.owner_id=r.owner_id "
-                      "WHERE r.owner_id=?1 AND r.component_id=?2 AND r.component_revision=?3 AND "
-                      "r.valid_to_seq IS NULL "
-                      "AND m.memory_id=?4 AND m.retired_seq IS NULL",
-                      {owner, cid, rev, mid})) != 1)
-                throw std::runtime_error("personality_source_changed");
-        }
-        const auto revision = previous + 1;
-        run(db,
-            "INSERT INTO "
-            "personality_revision(owner_id,revision,source_snapshot_seq,model_id,model_hash,prompt_"
-            "key,prompt_version,"
-            "generated_at,input_digest,processed_seq,processed_component_id,scope_complete) "
-            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            {owner, revision, snapshot, models.chat_model(), model_hash, instruction.key,
-             instruction.version, now(),
-             support::sha256(context.dump() + previous_items.dump() + bio.dump()), next_seq,
-             next_id, std::int64_t(!has_more)});
-        auto save = [&](const Json &entry, const std::string &kind) {
-            const auto item = id(db);
-            run(db, "INSERT INTO personality_item VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                {owner, revision, item, kind, text(entry, "title"), text(entry, "statement"),
-                 text(entry, "status"),
-                 entry.contains("event_quote") ? Value(text(entry, "event_quote")) : Value(nullptr),
-                 entry.contains("meaning_quote") ? Value(text(entry, "meaning_quote"))
-                                                 : Value(nullptr)});
-            std::set<std::string> unique;
-            for (const auto &value : entry.at("evidence_ids")) {
-                const auto local = value.get<std::string>();
-                if (!unique.insert(local).second)
-                    continue;
-                const auto &[cid, rev, mid] = refs.at(local);
-                (void)mid;
-                run(db, "INSERT INTO personality_evidence VALUES(?1,?2,?3,?4,?5)",
-                    {owner, revision, item, cid, rev});
-            }
-        };
-        for (const auto &entry : output.at("claims"))
-            save(entry, "trait");
-        for (const auto &entry : output.at("core_memories"))
-            save(entry, "core_memory");
-        run(db, "UPDATE personality_revision SET is_sealed=1 WHERE owner_id=?1 AND revision=?2",
-            {owner, revision});
-        commit(db, owner);
-        ++batches;
-        run(db,
-            "UPDATE processing_job SET result_json=?3,done_count=?4,total_count=?5,updated_at=?6 "
-            "WHERE owner_id=?1 AND job_id=?2",
-            {owner, job,
-             Json{{"revision", revision}, {"processed_components", processed}, {"batches", batches}}
-                 .dump(),
-             processed, processed + (has_more ? 1 : 0), now()});
-        if (!has_more)
-            return {{"profile_updated", true},
-                    {"revision", revision},
-                    {"processed_components", processed},
-                    {"batches", batches},
-                    {"unresolved", Json::array()}};
-    }
 }
 
 } // namespace her_memeries::service

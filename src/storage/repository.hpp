@@ -30,7 +30,10 @@ class Repository {
     Json list_stores(std::int64_t offset, std::int64_t limit) const;
     Json get_store(const std::string &owner) const;
     Json register_rule(const Json &request) const;
-    Json write_memory(const std::string &owner, const Json &request) const;
+    Json write_memory(const std::string &owner, const Json &request,
+                      bool enqueue_index = false) const;
+    Json queue_index(const std::string &owner, const std::string &memory,
+                     const Json &request) const;
     Json get_memory(const std::string &owner, const std::string &memory,
                     std::int64_t snapshot = 0) const;
     Json list_memories(const std::string &owner, std::int64_t offset, std::int64_t limit,

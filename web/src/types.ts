@@ -13,7 +13,7 @@ export interface GraphEdge { id: string; source: string; target: string; label: 
 export interface MemoryGraph { nodes: GraphNode[]; edges: GraphEdge[]; memory_id: string; snapshot: number }
 export interface Job { job_id: string; source_actor_entity_id?:string|null; kind: string; status: 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; phase: string; created_at: number; memory_id?: string | null; error_code?: string | null; error_detail?: string | null; done_count: number; total_count: number; result?: {memory_ids?: string[]; unresolved?: {reason: string; text?: string; statement?: string}[]; reason?: string} }
 export interface ModelStatus { configured: boolean; name: string; state: string }
-export interface RuntimeStatus { embedding: ModelStatus; extraction: ModelStatus }
+export interface RuntimeStatus { embedding: ModelStatus }
 export interface SearchResult { memory_id: string; component_id: string; component_revision: number; text: string; similarity: number; modality: 'asserted'|'reported'|'planned'|'imagined'|'conditional'|'undetermined'|null;negated:boolean;rule:string; evidence: string; source?: string }
 export interface TimelineEntry { memory_id: string; label: string; event_date: string | null; date_precision: string | null; stage: 'childhood' | 'adolescence' | 'adulthood' | 'mixed' | 'unknown'; age_min?: number | null; age_max?: number | null; date_basis?: string; date_assumptions?:string[]; evidence: string }
 export interface SourceRef { memory_id: string; component_id: string; component_revision: number }

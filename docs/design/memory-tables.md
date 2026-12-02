@@ -1,6 +1,6 @@
 # 记忆库物理表与持久化约束
 
-日期：2026-12-02。当前服务使用 SQLite 3.54.1、Schema V7；初始基线 35 张表，V2 增加 7 张，V3 调整人格版本与种入已实测契约，共 42 张 STRICT 表。内容语义见[修订设计](memory-tables-revised.md)，实现与验证见[开发计划](../development/backend-plan.md)。
+日期：2026-12-02。当前服务使用 SQLite 3.54.1、Schema V8；初始基线 35 张表，V2 增加 7 张，V3 调整人格版本与种入已实测契约，共 42 张 STRICT 表。内容语义见[修订设计](memory-tables-revised.md)，实现与验证见[开发计划](../development/backend-plan.md)。
 
 ## 1. 表按职责分组
 
@@ -12,9 +12,9 @@
 | 原始材料与出处 | material、material_fragment、acquisition、component_evidence |
 | 报告与使用状态 | component_state_report、component_activation、component_state_revision |
 | 模型表示与依赖 | embedding_space、embedding_profile、component_embedding、embedding_dependency |
-| V2：模型执行、生涯、自我整理 | Prompt、processing_job、biographical_claim、temporal_projection、personality_revision、personality_item、personality_evidence |
+| 任务、生涯及已存派生记录 | Prompt、processing_job、biographical_claim、temporal_projection、personality_revision、personality_item、personality_evidence |
 
-模型不会输出这些表。一段话先识别完整表达及原文编号；后续角色提取直接读取被选中的原文，避免把前一步改写误当事实；实体身份、成分版本、材料位置、向量与作业状态由后端建立。自动提取当前使用人物／对象／概念引用及关系框架；保留的五感等载荷有 DDL 定义，但尚未接入自动提取，不能宣称全类型模型识别已经完成。
+当前 API 接收调用方已经整理好的 source 与 relations，由后端建立实体身份、成分版本、原文位置及向量索引任务。上游不需要提交数据库表或生成主键。接口和身份引用格式见[通用结构化 API](../api/structured-memory.md)。本服务不提供自动提取；其他已定义载荷尚未全部接入公开写入入口，不会丢弃不支持字段后返回成功。
 
 ## 2. 内容与来源
 
@@ -32,17 +32,15 @@ V2 的 `biographical_claim` 保存某人的年龄断言、出生日期、经历�
 
 年龄和阶段必须来自明确断言；动作主体不自动成为时间词中年龄的主体。只有“八岁那年”但没有明确年龄承载者时保留原词，不给动作参与者猜年龄。同条记忆中有明确本人年龄断言时，可结合既有生日范围推事件日期，并说明未确定周岁口径的假设。别人的年龄依据按其 entity_id 计算；只有主体参与的成分才使用主体出生范围给出经历年龄。模型不负责日历运算，阶段不直接决定核心性或人格。
 
-## 4. 核心记忆与人格线索
+## 4. 已存人格与核心记录
 
-`personality_revision` 保存原文快照、生成模型及文件哈希、Prompt 版本、输入摘要、已处理游标、批次完整状态和封存标记。每批最多 8 个新增／改版的主体相关成分；后端保留上一版被采用项目的原文依据，连同本批内容让模型重新核对。按真实游标继续读取，覆盖中间记录；模型仍只保留有限项自我认识，不声称摘要包含全部内容。
+人格生成属于调用方。本服务已经移除 Prompt 执行器、聊天模型进程和人格生成作业；已有 personality_revision / item / evidence 仍可读取，保存的来源引用和旧版本不因此改写。
 
-模型只选择原文句子编号。明确自述由后端复制原句；跨经历倾向必须标 hypothesis，至少来自两个不同原始材料哈希。核心候选要同时指向过去经历句与当下持续意义句，两句必须能追溯同份材料。模型判断仍可能漏选或理解错误，结构校验不是心理学正确性证明。
-
-`personality_item` 保存自述／倾向／核心候选；核心候选另存 event_quote 与 meaning_quote。`personality_evidence` 固定成分版本。提交时检查上一版未被替换、来源仍有效、提交前完整性视图为空，再封存整版；不能晚加项目或依据。来源变化时读取返回 stale_evidence，重新整理从有效来源重建。生涯资料按同一来源快照读取；生日范围或冲突状态改变时重扫历史材料。前端来源链接使用该版记录的历史快照。
+这些记录中已有的模型／Prompt 标识是历史出处，不代表当前服务具有模型生成能力。现有封存与来源变旧检查继续生效；本次结构化记忆写入接口不生成这些记录，也不把童年标签直接升级成人格。
 
 ## 5. 召回、使用与向量
 
-`embedding_space` 固定实际模型文件、768 维、float32 小端、mean pooling、L2 与 cosine。`embedding_profile` 存编码前缀、投影定义、上下文与运行时版本；模型哈希没有对应 profile 时明确拒绝。当前配置来自实测的 Elya EmbeddingGemma，查询与文档都使用这一空间。
+`embedding_space` 登记实际模型、维度及编码要求。当前已验证配置为 768 维、float32 小端、mean pooling、L2 与 cosine。`embedding_profile` 存编码前缀、投影定义、上下文与运行时版本；模型哈希没有对应 profile 时明确拒绝。部署配置直接指定运行时、模型文件和 profile_id，与调用方应用无关；查询与文档必须使用同一空间。程序校验实际模型哈希、维度及上下文与 profile 匹配，不按应用名选择模型。
 
 每条 `component_embedding` 保存实际输入材料、内容版本及所有已展开依赖。模型在写事务之外运行，写入前再次核对依赖。SQLite 内部的 `her_cosine` 计算距离，SQL 完成过滤、排序和 LIMIT；没有向前端或业务内存加载全候选库。
 
@@ -50,15 +48,17 @@ V2 的 `biographical_claim` 保存某人的年龄断言、出生日期、经历�
 
 使用接口只登记调用方确认使用的内容版本。同一 operation_key 返回已有结果；相同 namespace/event_key/成分版本不能重复累计。内容、向量不因此改写。计算状态可另存有版本算法输出，但当前没有经校准的神经强度或主观鲜明度函数，返回 `strength_status=not_computed`；这与召回已使用真实次数排序并不矛盾。
 
-## 6. 作业与执行
+## 6. 结构化写入和索引任务
 
-`processing_job` 保存输入身份、请求摘要、原文材料、Prompt／模型溯源、进度、结果和失败信息。C++ 后台工作线程串行领取持久任务；HTTP 线程负责提交和查询。提取框架先由独立的 memory.verify Prompt 核对人物方向、否定、时间性质与原文支持；未通过的候选留在作业未解析清单，只有通过者进入内容写入。这一模型检查并不构成语义无误的保证。原文处理可能 completed、partial 或 failed，partial 必须列出未解析部分及已保存记忆。
+`processing_job` 的新执行类型只有 embedding，target_memory_id 以 owner 复合外键指向已经保存的记忆。原文、来源、结构化内容和该索引任务一起提交；写入接口返回内容身份和任务身份，调用方不必再次请求服务完成插入。
 
-数据库进程锁在任务恢复之前获取，防止两个进程同时恢复同库。上次运行未完成的任务标记 processing_interrupted，不静默重跑。尚未领取任务时的写锁竞争属于队列调度；模型工作失败不会自动重试。队列或失败持久化出现致命错误时就绪探针失败，拒绝新模型作业。同库写语句和显式写事务在 C++ 接入层统一排队；只读查询并发，模型推理不持有写事务。门闩随未提交事务和 SQLite 句柄释放，不以忙重试模拟可靠性。服务另保留空闲连接，避免最后连接关闭与新连接打开时的 WAL 清理竞争。
+后端工作线程只做确定性的生涯／时间注记和本地向量索引。索引成功、失败与内容已保存状态分开，失败不会假造向量或重插内容。后台不调用聊天接口，不做语义提取或模型复核。
+
+同库写语句及写事务统一排队，只读并发，向量计算在内容写事务之外。进程锁保护同库工作线程和 Schema 维护。重启后未完成的索引任务明确标记中断；V8 取消尚未执行完的旧生成作业，保留已完成记录和原文。
 
 ## 7. Schema 演进与门禁
 
-初始基线：[memory-tables.sql](memory-tables.sql)。连续迁移：[V2](../../src/database/migrations/002_memory_service.sql)、[V3](../../src/database/migrations/003_memory_runtime.sql)、[V4](../../src/database/migrations/004_extraction_contract.sql)、[V5](../../src/database/migrations/005_semantic_verification.sql)、[V6](../../src/database/migrations/006_source_role_contract.sql)、[V7](../../src/database/migrations/007_reasoning_budgets.sql)。V4–V7 演进模型契约和逐步骤预算；当前结构整理为 2048 token 思考预算、4096 token 总输出上限，逐项复核为 768 / 3072，识别与人格整理关闭思考。预算和开关均从 Prompt 读取。新库依次执行 V1→V2→V3→V4→V5→V6→V7；已有库只在明确的 `--migrate-schema` 命令下升级，普通启动只检查，不自动改表。当前服务仅接受 V7，没有历史协议或资料搬运兼容层。
+初始基线：[memory-tables.sql](memory-tables.sql)。连续迁移：[V2](../../src/database/migrations/002_memory_service.sql)、[V3](../../src/database/migrations/003_memory_runtime.sql)、[V4](../../src/database/migrations/004_extraction_contract.sql)、[V5](../../src/database/migrations/005_semantic_verification.sql)、[V6](../../src/database/migrations/006_source_role_contract.sql)、[V7](../../src/database/migrations/007_reasoning_budgets.sql)、[V8](../../src/database/migrations/008_structured_memory_api.sql)。V2–V7 中的生成设置作为历史记录保留；V8 把执行边界改为结构化 API 写入与向量索引，当前运行代码不读取 Prompt。新库依次执行 V1→V2→V3→V4→V5→V6→V7→V8；已有库只在明确的 `--migrate-schema` 命令下升级，普通启动只检查，不自动改表。当前服务仅接受 V8，没有历史协议或资料搬运兼容层。
 
 发现错误记忆可通过带 operation_key 和 reason 的 retire 接口关闭整条记忆的当前有效期；它退出当前召回、时间线及人格新输入，原文和旧快照保留。已生成人格依赖因此变旧时明确返回 stale_evidence。
 

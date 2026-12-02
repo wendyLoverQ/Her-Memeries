@@ -7,4 +7,5 @@ inline constexpr std::string_view migration_4 = R"HERMIG(@HER_MEMERIES_MIGRATION
 inline constexpr std::string_view migration_5 = R"HERMIG(@HER_MEMERIES_MIGRATION_5@)HERMIG";
 inline constexpr std::string_view migration_6 = R"HERMIG(@HER_MEMERIES_MIGRATION_6@)HERMIG";
 inline constexpr std::string_view migration_7 = R"HERMIG(@HER_MEMERIES_MIGRATION_7@)HERMIG";
+inline constexpr std::string_view migration_8 = R"HERMIG(@HER_MEMERIES_MIGRATION_8@)HERMIG";
 }

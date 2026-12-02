@@ -2,17 +2,19 @@
 
 研究并模拟人脑记忆的形成、组织、提取、更新和遗忘机制。
 
-## 本地记忆服务
+## 通用记忆服务
 
-C++20 后端负责原文、类型化内容、年龄日历运算、真实向量召回和有来源的人格整理；React 前端提供记忆图谱、错误记忆标记、原文查看、生命时间线、年龄依据、核心候选和处理记录。没有交互式记忆命令行。
+Her-Memeries 是独立的结构化记忆后端。调用方在自己的应用中用大模型处理原文，再通过一次 API 写入结构化内容；本服务负责校验、身份与关系绑定、事务存储、时间／年龄计算、本地向量索引和检索。服务没有聊天模型，不会提取、改写或用另一次生成请求复核原文。
 
-原文进入后端持久队列，Qwen 3.5 9B 先识别完整表达，再整理必要角色。后台额外核对候选的原文支持、人物方向和时间性质，再检查字段与引用后保存；EmbeddingGemma 300M 生成真实 768 维向量。资料不足或校验失败会在处理记录中显示；模型结构合法不代表所有语义都正确。复杂材料的本地解析和逐项核对需要分钟级后台处理。
+Elya 是一个接入示例，不是唯一客户端。外部身份使用通用 `namespace/key`，代码不识别任何特定应用的角色格式，也不读取调用方数据库或配置文件。完整请求示例见[结构化记忆 API](docs/api/structured-memory.md)。
 
-年龄推导返回生日范围、冲突或未知。童年／青少年是展示分组，不能独自证明人格。人格页保存带版本和依据的自述／假说，核心候选同时保留过去经历及它延续至今的原文联系。
+例如，用户说“我喜欢吃苹果”：调用方提交原文、用户身份和“喜欢吃—苹果”的关系。记忆可以属于角色的记忆库，但关系主体仍是说话用户，后端不会把用户的喜好改成角色自己的。
 
-### 构建与启动
+前端提供记忆图谱、时间线、原文追溯、索引状态和错误标记；它不提供原文自动提取或人格生成。已有的人格／核心记录可查看，但生成和应用由调用方负责。
 
-需要 C++20、CMake 3.28+、Ninja、OpenSSL 3+、Node.js 与 npm。CMake 固定 C++ 依赖版本和归档 SHA；前端以 `web/package-lock.json` 固定依赖。
+### 构建与运行
+
+需要 C++20、CMake 3.28+、Ninja、OpenSSL 3+、Node.js 与 npm。
 
 ```bash
 cmake --preset debug
@@ -21,7 +23,7 @@ npm ci --prefix web
 npm run build --prefix web
 ```
 
-根据 `.env.example` 配置绝对路径。程序只读进程环境变量；在仓库根目录加载自己的 `.env.local` 后启动：
+按 `.env.example` 设置数据库、网页目录和向量配置的绝对路径。程序只读进程环境变量，不自动加载 dotenv：
 
 ```bash
 set -a
@@ -32,29 +34,32 @@ set +a
 ./build/debug/her_memeries_server
 ```
 
-默认访问 [本地记忆服务](http://127.0.0.1:8080)。`HER_MEMERIES_WEB_ROOT` 指向 `web/dist`，C++ 服务同时提供网页和 API；无需另外启动前端应用。停止使用 Ctrl+C：服务停止接收 HTTP，后台完成当前处理并退出，随后结束自己启动的模型子进程。
+默认访问 [本地界面](http://127.0.0.1:8080)。同一 C++ 服务提供 API 和 `web/dist` 静态资源；停止使用 Ctrl+C。普通启动检查 Schema，已有库仅由明确的 `--migrate-schema` 命令升级；`--check-schema` 检查结构版本、外键和完整性。
 
-普通启动检查现有 Schema，不自动升级。已有服务库在停止服务并确认目标后使用 `--migrate-schema`；`--check-schema` 检查版本与完整性。它们是数据库维护命令。旧 PostgreSQL 配置和旧草案数据不提供兼容、转换或导入。
+### 独立向量配置
 
-`HER_LOCAL_AI_SETTINGS_PATH`、`HER_LOCAL_AI_RESOURCE_ROOT` 复用 Elya 的实际聊天与向量模型配置／资源；`HER_MEMERIES_RUNTIME_DIR` 保存本服务模型日志。没有配置模型时数据读取、年龄计算可用，模型接口明确拒绝请求。现有 Elya 数据库不属于本服务持久层。
+使用 `HER_EMBEDDING_CONFIG_PATH` 指向本服务自己的配置文件，格式见 [embedding-config.example.json](embedding-config.example.json)。配置包括运行时路径、模型文件路径、模型标识、profile_id、维度、上下文长度与 CPU 线程数。路径可指向任何已有资源位置；本机复用已有的模型文件不构成应用依赖。
 
-### 数据与运行契约
+当前已验证的本地编码方案为 EmbeddingGemma 300M、768 维、mean pooling、L2 与 cosine。程序核对配置选择的 profile、实际模型文件哈希、维度及上下文，避免混用不同表示。服务不需要调用方提供聊天模型地址、密钥或生成参数。
 
-- SQLite 3.54.1、WAL、外键、STRICT 表；当前 42 张表。初始基线与连续迁移由服务显式执行，原始数据库不入库。
-- 库级 self 身份、成分版本、来源、使用记录与向量依赖分开保存；历史快照不会自动跟随新内容。
-- 使用只有调用方确认后才登记；检索候选、打开图谱不会冒充成功使用。重复事件受幂等键约束。
-- `/health/live` 检查进程；`/health/ready` 同时检查数据库和后台队列。部分完成和失败均有可查询原因，不自动重跑模型任务。
-- 列表有实际分页，向量相似度与过滤排序在 SQLite 查询侧完成；当前为精确扫描，未验证大规模性能。
+### 存储与边界
 
-最小门禁：
+- SQLite 3.54.1、WAL、STRICT 表，当前 Schema V8。原文、结构化内容、来源和索引任务在一次事务保存。
+- 内容保存成功立即返回 memory_id，向量索引状态单独报告；后台只运行确定性注记和本地向量编码，失败不会伪造向量或重插内容。
+- 库拥有者与被记住的人不同；同一外部身份在库内复用，名称不用于跨记忆自动合并人物。
+- 查询返回可追溯候选。表达性质、否定与人物可过滤；相似度不能代替事实、好感度或记忆强度。
+- 调用方实际使用内容后登记 use，相同事件只计一次；读取图谱和搜索不自动加深。
+- 原文自动提取 `/ingest` 和人格生成 `/reflect` 已移除，不保留旧执行链。历史资料保留供审计，不代表服务仍有生成能力。
+
+现有门禁：
 
 ```bash
 python3 docs/design/memory-tables.check.py
 cmake --build --preset debug
-npm run build --prefix web
+npm run check --prefix web
 ```
 
-[物理设计](docs/design/memory-tables.md)说明表与提交约束；[开发计划](docs/development/backend-plan.md)记录接口、实现和真实验证范围；[机制证据](docs/research/lifespan-self-and-retrieval.md)区分实验依据与工程策略。五感等全部类型的自动提取、神经强度标定、完整非陈述性记忆仍不属于已经验证的能力。
+[物理设计](docs/design/memory-tables.md)、[开发计划与验证](docs/development/backend-plan.md)和[机制证据](docs/research/lifespan-self-and-retrieval.md)区分数据契约、工程选择与研究边界。
 
 ## 研究进展
 

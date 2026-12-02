@@ -98,7 +98,7 @@ std::vector<std::byte> bytes(const std::string &value) {
 }
 void check(Connection &db) {
     if (one_int(query(db, "PRAGMA application_id")) != 1213026905 ||
-        one_int(query(db, "PRAGMA user_version")) != 7) {
+        one_int(query(db, "PRAGMA user_version")) != 8) {
         throw RequestError(503, "memory_schema_not_initialized");
     }
     auto probe = query(db, "SELECT subject_id FROM subject LIMIT 1");
@@ -264,6 +264,47 @@ Json target_json(Statement &q) {
         result["boolean"] = q.column_integer(8) != 0;
     return result;
 }
+Json store_rule(Connection &db, const Json &request) {
+    keys(request, {"key", "version", "kind", "definition", "value_form", "slots"});
+    const auto key = text(request, "key"), kind = text(request, "kind"),
+               definition = text(request, "definition");
+    if (kind != "action" && kind != "relation" && kind != "attribute")
+        throw RequestError(400, "rule_kind_not_supported");
+    if (key == "same_identity" || key == "distinct_identity")
+        throw RequestError(409, "builtin_rule_reserved");
+    const auto ver = integer(request, "version", 1);
+    if (ver < 1)
+        throw RequestError(400, "rule_version_invalid");
+    const auto &slots = items(request, "slots");
+    Value value_form = nullptr;
+    if (kind == "attribute")
+        value_form = text(request, "value_form");
+    else if (request.contains("value_form"))
+        throw RequestError(400, "value_form_not_applicable");
+    if (kind == "attribute" && !slots.empty())
+        throw RequestError(400, "attribute_slots_not_allowed");
+    const auto id = new_id(db);
+    run(db,
+        "INSERT INTO semantic_rule(rule_id,rule_key,version,rule_kind,definition,value_form) "
+        "VALUES(?1,?2,?3,?4,?5,?6)",
+        {id, key, ver, kind, definition, value_form});
+    for (const auto &slot : slots) {
+        keys(slot, {"name", "kind", "target_type", "entity_kind", "min", "max"});
+        const auto sk = text(slot, "kind"), tt = text(slot, "target_type");
+        const auto min = integer(slot, "min", 0);
+        Value max = nullptr;
+        if (slot.contains("max") && !slot["max"].is_null())
+            max = integer(slot, "max", 0);
+        run(db,
+            "INSERT INTO "
+            "semantic_rule_slot(rule_id,slot_symbol,slot_kind,target_type,entity_kind,reference_"
+            "mode,min_count,max_count) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            {id, text(slot, "name"), sk, tt, optional_text(slot, "entity_kind"),
+             tt == "content_snapshot" ? Value(std::string("snapshot")) : Value(nullptr), min, max});
+    }
+    run(db, "UPDATE semantic_rule SET is_sealed=1 WHERE rule_id=?1", {id});
+    return {{"rule_id", id}, {"key", key}, {"version", ver}};
+}
 } // namespace
 
 Repository::Repository(std::string database_path) : path_(std::move(database_path)) {}
@@ -297,6 +338,7 @@ void Repository::initialize_schema() const {
     db.execute_schema(std::string(database::migration_5));
     db.execute_schema(std::string(database::migration_6));
     db.execute_schema(std::string(database::migration_7));
+    db.execute_schema(std::string(database::migration_8));
     commit_checked(db);
 }
 void Repository::migrate_schema() const {
@@ -305,11 +347,11 @@ void Repository::migrate_schema() const {
     if (one_int(query(db, "PRAGMA application_id")) != 1213026905)
         throw RequestError(409, "database_application_mismatch");
     const auto version = one_int(query(db, "PRAGMA user_version"));
-    if (version == 7) {
+    if (version == 8) {
         db.rollback();
         return;
     }
-    if (version < 1 || version > 6)
+    if (version < 1 || version > 7)
         throw RequestError(409, "schema_version_unsupported");
     if (version == 1)
         db.execute_schema(std::string(database::migration_2));
@@ -321,7 +363,9 @@ void Repository::migrate_schema() const {
         db.execute_schema(std::string(database::migration_5));
     if (version <= 5)
         db.execute_schema(std::string(database::migration_6));
-    db.execute_schema(std::string(database::migration_7));
+    if (version <= 6)
+        db.execute_schema(std::string(database::migration_7));
+    db.execute_schema(std::string(database::migration_8));
     commit_checked(db);
 }
 Json Repository::create_store(const Json &request) const {
@@ -373,58 +417,23 @@ Json Repository::get_store(const std::string &owner) const {
             {"display_name", q.column_text(3) ? Json(*q.column_text(3)) : Json(nullptr)}};
 }
 Json Repository::register_rule(const Json &request) const {
-    keys(request, {"key", "version", "kind", "definition", "value_form", "slots"});
-    const auto key = text(request, "key"), kind = text(request, "kind"),
-               definition = text(request, "definition");
-    if (kind != "action" && kind != "relation" && kind != "attribute")
-        throw RequestError(400, "rule_kind_not_supported");
-    if (key == "same_identity" || key == "distinct_identity")
-        throw RequestError(409, "builtin_rule_reserved");
-    const auto ver = integer(request, "version", 1);
-    if (ver < 1)
-        throw RequestError(400, "rule_version_invalid");
-    const auto &slots = items(request, "slots");
-    Value value_form = nullptr;
-    if (kind == "attribute")
-        value_form = text(request, "value_form");
-    else if (request.contains("value_form"))
-        throw RequestError(400, "value_form_not_applicable");
-    if (kind == "attribute" && !slots.empty())
-        throw RequestError(400, "attribute_slots_not_allowed");
     Connection db{path_};
     check(db);
     db.begin();
-    const auto id = new_id(db);
-    run(db,
-        "INSERT INTO semantic_rule(rule_id,rule_key,version,rule_kind,definition,value_form) "
-        "VALUES(?1,?2,?3,?4,?5,?6)",
-        {id, key, ver, kind, definition, value_form});
-    for (const auto &slot : slots) {
-        keys(slot, {"name", "kind", "target_type", "entity_kind", "min", "max"});
-        const auto sk = text(slot, "kind"), tt = text(slot, "target_type");
-        const auto min = integer(slot, "min", 0);
-        Value max = nullptr;
-        if (slot.contains("max") && !slot["max"].is_null())
-            max = integer(slot, "max", 0);
-        run(db,
-            "INSERT INTO "
-            "semantic_rule_slot(rule_id,slot_symbol,slot_kind,target_type,entity_kind,reference_"
-            "mode,min_count,max_count) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            {id, text(slot, "name"), sk, tt, optional_text(slot, "entity_kind"),
-             tt == "content_snapshot" ? Value(std::string("snapshot")) : Value(nullptr), min, max});
-    }
-    run(db, "UPDATE semantic_rule SET is_sealed=1 WHERE rule_id=?1", {id});
+    auto result = store_rule(db, request);
     commit_checked(db);
-    return {{"rule_id", id}, {"key", key}, {"version", ver}};
+    return result;
 }
-
-Json Repository::write_memory(const std::string &owner, const Json &request) const {
-    keys(request, {"operation_key", "source", "entities", "bindings", "components"});
+Json Repository::write_memory(const std::string &owner, const Json &request,
+                              bool enqueue_index) const {
+    keys(request, {"operation_key", "source", "entities", "bindings", "components", "rules"});
     const auto operation = text(request, "operation_key"), digest = sha256(request.dump());
     const auto &source = request.at("source");
-    keys(source,
-         {"text", "namespace", "key", "speaker_entity_id", "acquisition_id", "authored_on"});
-    const bool reuse_source = source.contains("acquisition_id");
+    keys(source, {"text", "namespace", "key", "speaker_entity_id", "speaker_ref", "acquisition_id",
+                  "authored_on"});
+    if (source.contains("speaker_ref") && source.contains("speaker_entity_id"))
+        throw RequestError(400, "source_identity_mixed");
+    bool reuse_source = source.contains("acquisition_id");
     if (reuse_source && source.size() != 1)
         throw RequestError(400, "source_reference_mixed");
     std::string original, ns, source_key, material, acquisition;
@@ -436,8 +445,8 @@ Json Repository::write_memory(const std::string &owner, const Json &request) con
         speaker_id = optional_text(source, "speaker_entity_id");
         authored_on = optional_text(source, "authored_on");
     }
-    const auto &entity_inputs = items(request, "entities"), &bindings = items(request, "bindings"),
-               &components = items(request, "components");
+    Json entity_inputs = items(request, "entities");
+    const auto &bindings = items(request, "bindings"), &components = items(request, "components");
     if (bindings.empty() || components.empty())
         throw RequestError(400, "memory_content_required");
     Connection db{path_};
@@ -448,10 +457,34 @@ Json Repository::write_memory(const std::string &owner, const Json &request) con
         const auto id =
             one_text(query(db, "SELECT memory_id FROM memory WHERE owner_id=?1 AND created_seq=?2",
                            {owner, replay}));
-        return {{"memory_id", id},
-                {"change_seq", replay},
-                {"replayed", true},
-                {"embedding_status", "not_generated"}};
+        Json result{{"memory_id", id}, {"change_seq", replay}, {"replayed", true}};
+        if (enqueue_index) {
+            auto task = query(db,
+                              "SELECT job_id,status,source_actor_entity_id FROM processing_job "
+                              "WHERE owner_id=?1 AND operation_key=?2",
+                              {owner, "index/" + id});
+            if (!task.step())
+                throw RequestError(409, "memory_index_job_missing");
+            result["index_job_id"] = *task.column_text(0);
+            result["index_status"] = *task.column_text(1);
+            result["source_actor_entity_id"] =
+                task.column_text(2) ? Json(*task.column_text(2)) : Json(nullptr);
+        }
+        return result;
+    }
+    if (request.contains("rules")) {
+        for (const auto &definition : items(request, "rules")) {
+            auto existing = query(
+                db,
+                "SELECT rule_kind,is_sealed FROM semantic_rule WHERE rule_key=?1 AND version=?2",
+                {text(definition, "key"), integer(definition, "version", 1)});
+            if (existing.step()) {
+                if (existing.column_text(0) != text(definition, "kind") ||
+                    existing.column_integer(1) != 1)
+                    throw RequestError(409, "rule_definition_conflict");
+            } else
+                store_rule(db, definition);
+        }
     }
     if (reuse_source) {
         acquisition = text(source, "acquisition_id");
@@ -473,8 +506,54 @@ Json Repository::write_memory(const std::string &owner, const Json &request) con
         if (q.column_text(5))
             authored_on = *q.column_text(5);
     } else {
-        material = new_id(db);
-        acquisition = new_id(db);
+        auto prior =
+            query(db,
+                  "SELECT a.acquisition_id,a.material_id,a.source_actor_entity_id,a.authored_on,"
+                  "m.inline_bytes,m.storage_kind,m.media_type FROM acquisition a JOIN material m "
+                  "ON m.owner_id=a.owner_id "
+                  "AND m.material_id=a.material_id WHERE a.owner_id=?1 AND a.source_namespace=?2 "
+                  "AND a.external_key=?3",
+                  {owner, ns, source_key});
+        if (prior.step()) {
+            const Value prior_actor =
+                prior.column_text(2) ? Value(*prior.column_text(2)) : Value(nullptr);
+            const Value prior_date =
+                prior.column_text(3) ? Value(*prior.column_text(3)) : Value(nullptr);
+            if (prior.column_text(5) != "inline" ||
+                prior.column_text(6) != "text/plain; charset=utf-8" ||
+                prior.column_text(4) != original || prior_date != authored_on)
+                throw RequestError(409, "source_identity_conflict");
+            if (source.contains("speaker_ref")) {
+                const auto ref = text(source, "speaker_ref");
+                auto input = std::find_if(entity_inputs.begin(), entity_inputs.end(),
+                                          [&](const auto &e) { return text(e, "ref") == ref; });
+                if (input == entity_inputs.end() ||
+                    std::holds_alternative<std::nullptr_t>(prior_actor))
+                    throw RequestError(409, "source_identity_conflict");
+                const auto actor = std::get<std::string>(prior_actor);
+                if (input->contains("entity_id")) {
+                    if (text(*input, "entity_id") != actor)
+                        throw RequestError(409, "source_identity_conflict");
+                } else if (input->contains("identity_namespace")) {
+                    auto declared = query(
+                        db,
+                        "SELECT entity_id FROM entity WHERE owner_id=?1 AND identity_namespace=?2 "
+                        "AND identity_key=?3",
+                        {owner, text(*input, "identity_namespace"), text(*input, "identity_key")});
+                    if (!declared.step() || declared.column_text(0) != actor)
+                        throw RequestError(409, "source_identity_conflict");
+                } else
+                    (*input)["entity_id"] = actor;
+            } else if (speaker_id != prior_actor)
+                throw RequestError(409, "source_identity_conflict");
+            acquisition = *prior.column_text(0);
+            material = *prior.column_text(1);
+            speaker_id = prior_actor;
+            reuse_source = true;
+        } else {
+            material = new_id(db);
+            acquisition = new_id(db);
+        }
     }
     const auto seq = change(db, owner, operation, digest, "write_memory");
     const auto memory = new_id(db);
@@ -552,6 +631,15 @@ Json Repository::write_memory(const std::string &owner, const Json &request) con
                 {owner, cid, id, text(e, "name")});
         }
     }
+    if (source.contains("speaker_ref")) {
+        const auto ref = text(source, "speaker_ref");
+        if (!entity_ids.contains(ref))
+            throw RequestError(422, "source_reference_unknown");
+        speaker_id = entity_ids.at(ref);
+        one_text(query(
+            db, "SELECT entity_id FROM entity WHERE owner_id=?1 AND entity_id=?2 AND kind='person'",
+            {owner, speaker_id}));
+    }
     for (const auto &c : components) {
         const auto kind = text(c, "kind");
         if (kind != "action" && kind != "relation" && kind != "state")
@@ -612,11 +700,73 @@ Json Repository::write_memory(const std::string &owner, const Json &request) con
         for (const auto &entry : sources)
             evidence(db, owner, cid, entry, original, material, acquisition, seq);
     }
+    Json result{{"memory_id", memory},
+                {"change_seq", seq},
+                {"replayed", false},
+                {"source_actor_entity_id", std::holds_alternative<std::nullptr_t>(speaker_id)
+                                               ? Json(nullptr)
+                                               : Json(std::get<std::string>(speaker_id))}};
+    if (enqueue_index) {
+        const auto job = new_id(db);
+        const auto time = clock_us();
+        run(db,
+            "INSERT INTO "
+            "processing_job(owner_id,job_id,operation_key,request_sha256,kind,status,phase,target_"
+            "memory_id,"
+            "input_material_id,source_actor_entity_id,authored_on,created_at,updated_at) "
+            "VALUES(?1,?2,?3,?4,'embedding','queued','queued',?5,?6,?7,?8,?9,?9)",
+            {owner, job, "index/" + memory, digest, memory, material, speaker_id, authored_on,
+             time});
+        result["index_job_id"] = job;
+        result["index_status"] = "queued";
+    }
     commit_checked(db, owner);
-    return {{"memory_id", memory},
-            {"change_seq", seq},
-            {"replayed", false},
-            {"embedding_status", "not_generated"}};
+    return result;
+}
+
+Json Repository::queue_index(const std::string &owner, const std::string &memory,
+                             const Json &request) const {
+    keys(request, {"operation_key"});
+    const auto operation = "reindex/" + text(request, "operation_key");
+    const auto digest = sha256(Json{{"memory_id", memory}, {"request", request}}.dump());
+    Connection db{path_};
+    check(db);
+    db.begin();
+    auto prior = query(db,
+                       "SELECT job_id,request_sha256,kind FROM processing_job WHERE owner_id=?1 "
+                       "AND operation_key=?2",
+                       {owner, operation});
+    if (prior.step()) {
+        if (prior.column_text(1) != digest || prior.column_text(2) != "embedding")
+            throw RequestError(409, "operation_key_conflict");
+        return {{"job_id", *prior.column_text(0)}, {"replayed", true}};
+    }
+    one_text(query(
+        db,
+        "SELECT memory_id FROM memory WHERE owner_id=?1 AND memory_id=?2 AND retired_seq IS NULL",
+        {owner, memory}));
+    auto source = query(
+        db,
+        "SELECT a.material_id,a.source_actor_entity_id,a.authored_on FROM memory_component c "
+        "JOIN component_evidence e ON e.owner_id=c.owner_id AND e.component_id=c.component_id "
+        "JOIN acquisition a ON a.owner_id=e.owner_id AND a.acquisition_id=e.acquisition_id "
+        "WHERE c.owner_id=?1 AND c.memory_id=?2 ORDER BY e.created_seq,e.evidence_id LIMIT 1",
+        {owner, memory});
+    if (!source.step())
+        throw RequestError(422, "memory_source_missing");
+    const auto job = new_id(db);
+    const auto time = clock_us();
+    run(db,
+        "INSERT INTO "
+        "processing_job(owner_id,job_id,operation_key,request_sha256,kind,status,phase,target_"
+        "memory_id,"
+        "input_material_id,source_actor_entity_id,authored_on,created_at,updated_at) "
+        "VALUES(?1,?2,?3,?4,'embedding','queued','queued',?5,?6,?7,?8,?9,?9)",
+        {owner, job, operation, digest, memory, *source.column_text(0),
+         source.column_text(1) ? Value(*source.column_text(1)) : Value(nullptr),
+         source.column_text(2) ? Value(*source.column_text(2)) : Value(nullptr), time});
+    commit_checked(db);
+    return {{"job_id", job}, {"replayed", false}};
 }
 
 Json Repository::get_memory(const std::string &owner, const std::string &memory,
