@@ -115,6 +115,11 @@ int main(int argc, char **argv) {
         server.Get("/v1/embedding/status", [&](const auto &, auto &response) {
             send_json(response, Json{{"embedding", models.status()}});
         });
+        server.Get(R"(/v1/prompts/memory\.extract/([0-9]+))",
+                   [&](const auto &request, auto &response) {
+                       send_json(response,
+                                 repository.get_extraction_prompt(number(request.matches[1], 0)));
+                   });
         server.Get("/v1/stores", [&](const auto &request, auto &response) {
             send_json(response,
                       repository.list_stores(number(request.get_param_value("offset"), 0),

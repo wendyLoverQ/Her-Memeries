@@ -58,7 +58,7 @@ V2 的 `biographical_claim` 保存某人的年龄断言、出生日期、经历�
 
 ## 7. Schema 演进与门禁
 
-初始基线：[memory-tables.sql](memory-tables.sql)。连续迁移：[V2](../../src/database/migrations/002_memory_service.sql)、[V3](../../src/database/migrations/003_memory_runtime.sql)、[V4](../../src/database/migrations/004_extraction_contract.sql)、[V5](../../src/database/migrations/005_semantic_verification.sql)、[V6](../../src/database/migrations/006_source_role_contract.sql)、[V7](../../src/database/migrations/007_reasoning_budgets.sql)、[V8](../../src/database/migrations/008_structured_memory_api.sql)。V2–V7 中的生成设置作为历史记录保留；V8 把执行边界改为结构化 API 写入与向量索引，当前运行代码不读取 Prompt。新库依次执行 V1→V2→V3→V4→V5→V6→V7→V8；已有库只在明确的 `--migrate-schema` 命令下升级，普通启动只检查，不自动改表。当前服务仅接受 V8，没有历史协议或资料搬运兼容层。
+初始基线：[memory-tables.sql](memory-tables.sql)。连续迁移：[V2](../../src/database/migrations/002_memory_service.sql)、[V3](../../src/database/migrations/003_memory_runtime.sql)、[V4](../../src/database/migrations/004_extraction_contract.sql)、[V5](../../src/database/migrations/005_semantic_verification.sql)、[V6](../../src/database/migrations/006_source_role_contract.sql)、[V7](../../src/database/migrations/007_reasoning_budgets.sql)、[V8](../../src/database/migrations/008_structured_memory_api.sql)。V2–V7 中的生成设置作为历史记录保留；V8 把执行边界改为结构化 API 写入与向量索引。当前代码另提供 `memory.extract` 的按版本只读接口，由调用方执行；候选尚未实测和种入，见[项目提示词](../prompts/README.md)。服务不执行任何 Prompt。新库依次执行 V1→V2→V3→V4→V5→V6→V7→V8；已有库只在明确的 `--migrate-schema` 命令下升级，普通启动只检查，不自动改表。当前服务仅接受 V8，没有历史协议或资料搬运兼容层。
 
 发现错误记忆可通过带 operation_key 和 reason 的 retire 接口关闭整条记忆的当前有效期；它退出当前召回、时间线及人格新输入，原文和旧快照保留。已生成人格依赖因此变旧时明确返回 stale_evidence。
 

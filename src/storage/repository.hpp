@@ -26,6 +26,7 @@ class Repository {
     void initialize_schema() const;
     void migrate_schema() const;
     void check_schema(bool integrity = false) const;
+    Json get_extraction_prompt(std::int64_t version) const;
     Json create_store(const Json &request) const;
     Json list_stores(std::int64_t offset, std::int64_t limit) const;
     Json get_store(const std::string &owner) const;

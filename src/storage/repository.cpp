@@ -308,6 +308,39 @@ Json store_rule(Connection &db, const Json &request) {
 } // namespace
 
 Repository::Repository(std::string database_path) : path_(std::move(database_path)) {}
+/**
+ * 按明确版本读取已发布的调用方提取契约；文本和输出约束只从 Prompt 读取，不执行模型。
+ * 开发 App：Codex；模型：GPT-6；模型 ID 无法确认。
+ */
+Json Repository::get_extraction_prompt(std::int64_t version) const {
+    if (version < 1)
+        throw RequestError(400, "prompt_version_invalid");
+    Connection db{path_};
+    check(db);
+    auto row = query(db,
+                     "SELECT SourceKey,Version,SystemPrompt,UserPrompt,OutputSchemaJson,"
+                     "MaxOutputTokens,EnableThinking,ReasoningBudget FROM Prompt "
+                     "WHERE SourceKey='memory.extract' AND Version=?1",
+                     {version});
+    if (!row.step())
+        throw RequestError(404, "prompt_not_published");
+    Json schema;
+    try {
+        schema = Json::parse(*row.column_text(4));
+    } catch (const Json::exception &) {
+        throw database::DatabaseError("prompt_output_schema_invalid");
+    }
+    if (!schema.is_object())
+        throw database::DatabaseError("prompt_output_schema_invalid");
+    return {{"source_key", *row.column_text(0)},
+            {"version", row.column_integer(1)},
+            {"system_prompt", *row.column_text(2)},
+            {"user_prompt", *row.column_text(3)},
+            {"output_schema", std::move(schema)},
+            {"max_output_tokens", row.column_integer(5)},
+            {"enable_thinking", row.column_integer(6) != 0},
+            {"reasoning_budget", row.column_text(7) ? Json(row.column_integer(7)) : Json(nullptr)}};
+}
 void Repository::check_schema(bool integrity) const {
     Connection db{path_};
     check(db);

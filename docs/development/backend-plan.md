@@ -7,6 +7,7 @@
 | 调用方 | 记忆服务 |
 | --- | --- |
 | 选择和调用自己的模型，理解原文 | 不配置、不加载、不调用聊天模型 |
+| 使用固定版本的项目提示词，一次输出结构化关系 | 维护 Prompt 与输出契约，提供按版本读取的接口；候选 v1 尚未实测发布 |
 | 提供结构化关系、原文依据和来源上下文 | 校验字段、角色、出处、身份和所有者，分配内部身份和版本 |
 | 明确记忆库范围与说话人身份 | 通过通用 external_key 与 namespace/key 定向定位资源 |
 | 组织对话、核心选择与人格生成 | 保存与检索记忆，提供原文与固定版本引用；不执行人格生成 |
@@ -30,6 +31,7 @@ HTTP 201 表示内容已保存，返回 memory_id、source_actor_entity_id、ind
 
 | 接口 | 职责 |
 | --- | --- |
+| GET /v1/prompts/memory.extract/{version} | 定向读取已发布的调用方 Prompt 与输出 Schema；缺少版本明确返回 404 |
 | POST /v1/stores | 按 external_key 创建或取得记忆库 |
 | POST /v1/stores/{owner}/memories | 一次写入结构化内容并登记索引任务 |
 | POST /v1/stores/{owner}/memories/{memory}/index | 显式重建索引，幂等且不重插内容；有效向量直接复用 |
@@ -58,6 +60,12 @@ HTTP 201 表示内容已保存，返回 memory_id、source_actor_entity_id、ind
 - Schema 31 项门禁、C++ 构建及前端构建通过；没有运行浏览器视觉验收。
 
 本轮只使用现有 Schema 门禁、最小构建和针对上述变更的接口核对，不新增全量测试。当前监听回环地址，不把数据作用域约束冒充公网账户认证。
+
+### 项目提示词补充
+
+已补入[调用方提示词候选及接入说明](../prompts/README.md)，并实现 `GET /v1/prompts/memory.extract/{version}`：只从数据库 Prompt 读取指定版本，不执行模型。尚未写入新 Prompt 记录，也未改变 Schema 或运行数据库。
+
+本次 C++ Debug 构建、候选 JSON／模板／引用静态检查，以及关系字段和 modality 与现有 API 的对照通过。未启动应用做接口实测，未进行真实聊天模型验证；候选发布仍待真实调用验证和结果确认，不以静态检查代替语义验证。
 
 ## 5. 历史验证的范围
 
